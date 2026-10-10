@@ -1,0 +1,16 @@
+# secrets / local config
+.env
+
+# python
+__pycache__/
+*.pyc
+.venv/
+
+# tooling caches
+.ruff_cache/
+
+# media and pipeline output (keep the directories, ignore their contents)
+media/*
+runs/*
+!media/.gitkeep
+!runs/.gitkeep

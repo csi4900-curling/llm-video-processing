@@ -1,0 +1,20 @@
+# canonical dependency list: pyproject.toml (uv sync) — this file mirrors it
+requests>=2.31
+pydantic>=2.7
+
+# GUI (python app/main.py) — needs GStreamer for video playback on Linux
+PySide6>=6.6
+
+# Local Cosmos3-Nano inference (cosmos.py)
+torch
+torchvision
+transformers>=5.11.0
+accelerate
+av
+pillow
+safetensors
+torchcodec
+
+# Dev tools (lint, type check)
+ruff>=0.16
+basedpyright>=1.40

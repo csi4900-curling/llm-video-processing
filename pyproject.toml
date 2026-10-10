@@ -1,0 +1,97 @@
+[project]
+name = "video-processing-pipeline"
+version = "0.1.0"
+description = "Wheelchair curling throw detection: clip preprocessing, model labeling CLI and PySide6 GUI."
+requires-python = ">=3.13"
+dependencies = [
+    "requests>=2.31",
+    "pydantic>=2.7",
+    "PySide6>=6.6",
+]
+
+[project.optional-dependencies]
+cosmos = [
+    "torch",
+    "torchvision",
+    "transformers>=5.11.0",
+    "accelerate",
+    "av",
+    "pillow",
+    "safetensors",
+    "torchcodec",
+]
+dev = [
+    "ruff>=0.16",
+    "basedpyright>=1.40",
+]
+
+[tool.ruff]
+line-length = 79
+indent-width = 4
+target-version = "py313"
+exclude = [
+    ".bzr",
+    ".direnv",
+    ".eggs",
+    ".git",
+    ".git-rewrite",
+    ".hg",
+    ".ipynb_checkpoints",
+    ".mypy_cache",
+    ".nox",
+    ".pants.d",
+    ".pyenv",
+    ".pytest_cache",
+    ".pytype",
+    ".ruff_cache",
+    ".svn",
+    ".tox",
+    ".venv",
+    ".vscode",
+    "__pypackages__",
+    "_build",
+    "buck-out",
+    "build",
+    "dist",
+    "node_modules",
+    "site-packages",
+    "venv",
+]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "C901",
+    "COM812",
+    "CPY001",
+    "PLR0912",
+    "PLR0913",
+    "PLR0915",
+    "PLR0917",
+    "PLR2004",
+    "S603",
+    "TD002",
+    "TD003",
+    "T201",
+]
+dummy-variable-rgx = "^_"
+
+[tool.ruff.lint.per-file-ignores]
+"app/*" = ["N802", "N815"]
+"tests/*" = ["S101", "SLF001"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.format]
+skip-magic-trailing-comma = true
+
+[tool.ruff.lint.isort]
+lines-after-imports = 2
+split-on-trailing-comma = false
+
+[tool.basedpyright]
+typeCheckingMode = "standard"
+
+[tool.uv]
+package = false
