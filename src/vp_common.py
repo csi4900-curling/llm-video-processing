@@ -12,13 +12,14 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
-# Project layout: source videos live in media/, preprocessing run dirs (clips,
-# frames, results) in runs/. All path references in the project go through
-# these constants.
-PROJECT_ROOT = Path(__file__).resolve().parent
+# Project layout: code and prompts live in src/, source videos in media/,
+# preprocessing run dirs (clips, frames, results) in runs/. All path
+# references in the project go through these constants.
+SRC_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SRC_DIR.parent
 MEDIA_DIR = PROJECT_ROOT / "media"
 RUNS_DIR = PROJECT_ROOT / "runs"
-PROMPTS_DIR = PROJECT_ROOT / "prompts"
+PROMPTS_DIR = SRC_DIR / "prompts"
 ENV_FILE = PROJECT_ROOT / ".env"
 
 # Resolved from PATH at import time so subprocess calls use absolute paths;
@@ -63,7 +64,8 @@ def coerce_bool(v: object) -> object:
 class ClipJudgment(BaseModel):
     """Strict schema for the model's per-clip answer.
 
-    Mirrors the field rules in prompts/wheelchair_curling.md; validation
+    Mirrors the field rules in experiments/prompts/wheelchair_curling.md;
+    validation
     failures flag formatting issues in the results file.
     """
 
@@ -95,7 +97,8 @@ class ClipJudgment(BaseModel):
 class ClipJudgmentMinimal(BaseModel):
     """Verdict-only schema for image models (no confidence or reason).
 
-    Mirrors prompts/wheelchair_curling_cosmos.md; any extra fields the model
+    Mirrors experiments/prompts/wheelchair_curling_cosmos.md; any extra
+    fields the model
     adds are ignored (they cost nothing to drop, and flagging them as errors
     would penalize a harmless habit).
     """
@@ -126,16 +129,20 @@ def find_videos(path: Path) -> list[Path]:
     """Collect video files under a path.
 
     If path is itself a video file, it is returned alone; otherwise every
-    video file found recursively under the directory is returned.
+    video file found recursively under the directory is returned. Hidden
+    directories (e.g. a set's .preview/ cut folder) are never scanned.
     """
     path = Path(path)
     if path.is_file():
         return [path] if path.suffix.lower() in VIDEO_EXTENSIONS else []
-    return sorted(
-        p
-        for p in path.rglob("*")
-        if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
-    )
+    out: list[Path] = []
+    for p in path.rglob("*"):
+        rel = p.relative_to(path)
+        if any(part.startswith(".") for part in rel.parts[:-1]):
+            continue
+        if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS:
+            out.append(p)
+    return sorted(out)
 
 
 def find_frames(clip_dir: Path) -> list[Path]:
@@ -298,6 +305,32 @@ def probe_duration(path: Path) -> float | None:
         return float(r.stdout.strip())
     except ValueError:
         return None
+
+
+def probe_codec(path: Path) -> str | None:
+    """Probe a media file's video codec name (e.g. "av1", "h264"), or None."""
+    r = subprocess.run(
+        [
+            FFPROBE,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    if r.returncode != 0:
+        return None
+    out = r.stdout.strip()
+    return out.splitlines()[0].strip() if out else None
 
 
 def resolve_thinking(level: str) -> tuple[dict | None, dict]:

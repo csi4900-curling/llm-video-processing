@@ -1,7 +1,11 @@
 """Analyze tab: classify clips via the local endpoint, in pausable batches.
 
-Top pane:    input (run dir + clip selection), server & model, settings,
-             existing-batch table, Start / Pause / Resume, progress + log.
+Top pane:    input (run dir + clip-set picker + clip selection), server &
+             model, settings, existing-batch table, Start / Pause / Resume,
+             progress + log. The clip set can be the run's original video
+             clips or one of the frame-only sets (condensed/,
+             cut_clips_final/, cut_clips_merged_beta/); input modes are
+             frames, video, or sheet (one contact-sheet image per clip).
 Bottom pane: split-view clip/frame browser with labeling (see pane_browse.py).
 """
 
@@ -41,7 +45,15 @@ from PySide6.QtWidgets import (
 
 import classify_curling as cc
 import vp_common as vpc
-from app.batch import BatchState, BatchWorker, list_batches, load_batch
+from app.batch import (
+    BATCHES_DIRNAME,
+    BatchState,
+    BatchWorker,
+    clip_key,
+    format_duration,
+    list_batches,
+    load_batch,
+)
 from app.pane_browse import BrowsePane
 
 
@@ -60,10 +72,19 @@ class AnalyzeTab(QWidget):
         self._worker: BatchWorker | None = None
         self._paused = False
         self._clips_all: list[Path] = []
+        self._frames_only = False
+        self._suppress_load = False  # while the set picker is being nudged
 
         # top pane, left column: server + settings + input
         server_grp = QGroupBox("Server & model")
         srv_form = QFormLayout(server_grp)
+        self.backend_combo = QComboBox()
+        self.backend_combo.addItem("OpenAI-compatible (local)", "openai")
+        self.backend_combo.addItem("Gemini (Google AI Studio)", "gemini")
+        self.backend_combo.currentIndexChanged.connect(
+            self._on_backend_changed
+        )
+        srv_form.addRow("Backend", self.backend_combo)
         self.endpoint_edit = QLineEdit(cc.DEFAULT_ENDPOINT)
         srv_form.addRow("Endpoint", self.endpoint_edit)
         self.key_edit = QLineEdit()
@@ -78,6 +99,9 @@ class AnalyzeTab(QWidget):
             "blank = currently loaded model on server"
         )
         refresh_btn = QPushButton("Refresh")
+        refresh_btn.setToolTip(
+            "Fetch the full model list from the server (network request)"
+        )
         refresh_btn.clicked.connect(self._refresh_models)
         model_row.addWidget(self.model_combo, 1)
         model_row.addWidget(refresh_btn)
@@ -87,7 +111,8 @@ class AnalyzeTab(QWidget):
         set_grid = QGridLayout(settings_grp)
 
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["frames", "video"])
+        # sheet first: preprocessed runs ship with a contact sheet per clip
+        self.mode_combo.addItems(["sheet", "frames", "video"])
         self.fps_spin = QDoubleSpinBox()
         self.fps_spin.setRange(0.1, 30.0)
         self.fps_spin.setSingleStep(0.5)
@@ -172,6 +197,18 @@ class AnalyzeTab(QWidget):
         run_row.addWidget(pick_run)
         in_lay.addLayout(run_row)
 
+        self.source_combo = QComboBox()
+        self.source_combo.addItem("run dir (original clips)", "")
+        self.source_combo.addItem("condensed/", "condensed")
+        self.source_combo.addItem(
+            "cut_clips_final/ (default set)", "cut_clips_final"
+        )
+        self.source_combo.addItem(
+            "cut_clips_merged_beta/ (beta)", "cut_clips_merged_beta"
+        )
+        self.source_combo.currentIndexChanged.connect(self._load_run_dir)
+        in_lay.addWidget(self.source_combo)
+
         self.clip_count_label = QLabel("no run dir selected")
         in_lay.addWidget(self.clip_count_label)
 
@@ -212,6 +249,7 @@ class AnalyzeTab(QWidget):
         self.batch_table.setHorizontalHeaderLabels(
             ["Batch", "Status", "Progress", "Model", "Updated"]
         )
+        self._batch_rows: list[dict] = []  # cached list_batches summaries
         self.batch_table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch
         )
@@ -238,15 +276,18 @@ class AnalyzeTab(QWidget):
         self.start_btn = QPushButton("Start")
         self.pause_btn = QPushButton("Pause")
         self.resume_btn = QPushButton("Resume selected")
+        self.del_batch_btn = QPushButton("Delete selected batch")
         self.dry_btn.clicked.connect(self._dry_run)
         self.start_btn.clicked.connect(self._start)
         self.pause_btn.clicked.connect(self._pause)
         self.resume_btn.clicked.connect(self._resume_selected)
+        self.del_batch_btn.clicked.connect(self._delete_selected_batch)
         for b in (
             self.dry_btn,
             self.start_btn,
             self.pause_btn,
             self.resume_btn,
+            self.del_batch_btn,
         ):
             btn_row.addWidget(b)
         btn_row.addStretch(1)
@@ -286,10 +327,43 @@ class AnalyzeTab(QWidget):
         """Append a line to the log view."""
         self.log_view.appendPlainText(msg)
 
-    def set_run_dir_text(self, path: str) -> None:
-        """Set the run dir text field and load it (cross-tab prefill)."""
+    def _apply_default_source(self, run_dir: Path) -> None:
+        """Default the clip-set picker to cut_clips_final when it exists.
+
+        A preprocessed run's throws live in cut_clips_final (c_NNN), so that
+        is the set to review; runs without the set keep the original clips.
+        The load trigger is suppressed — the caller loads once afterwards.
+        """
+        if not (run_dir / "cut_clips_final").is_dir():
+            return
+        idx = self.source_combo.findData("cut_clips_final")
+        in_range = 0 <= idx < self.source_combo.count()
+        if in_range and idx != self.source_combo.currentIndex():
+            self._suppress_load = True
+            try:
+                self.source_combo.setCurrentIndex(idx)
+            finally:
+                self._suppress_load = False
+
+    def set_run_dir_text(self, path: str, clip_source: str = "") -> None:
+        """Set the run dir (and optional clip set) and load it.
+
+        Cross-tab prefill after preprocessing selects cut_clips_final; with
+        no explicit set, defaults to cut_clips_final when the run has one.
+        """
         self.run_edit.setText(str(path))
-        self._load_run_dir()
+        if not clip_source:
+            self._apply_default_source(Path(path))
+            self._load_run_dir()
+            return
+        idx = self.source_combo.findData(clip_source)
+        if (
+            0 <= idx < self.source_combo.count()
+            and idx != self.source_combo.currentIndex()
+        ):
+            self.source_combo.setCurrentIndex(idx)  # triggers _load_run_dir
+        else:
+            self._load_run_dir()
 
     def _pick_run_dir(self) -> None:
         """Open a directory dialog for the run dir (defaults to runs/)."""
@@ -299,6 +373,7 @@ class AnalyzeTab(QWidget):
         d = QFileDialog.getExistingDirectory(self, "Select run dir", start)
         if d:
             self.run_edit.setText(d)
+            self._apply_default_source(Path(d))
             self._load_run_dir()
 
     def current_run_dir(self) -> Path | None:
@@ -306,26 +381,62 @@ class AnalyzeTab(QWidget):
         p = Path(self.run_edit.text().strip()).expanduser()
         return p if p.is_dir() else None
 
+    def _discover_clips(self, run_dir: Path) -> tuple[list[Path], bool]:
+        """Clips for the selected clip set; returns (clips, frames_only).
+
+        The original clips are video files anywhere under the run dir; a
+        clip set is the subdirs of <run>/<set>/ that contain frame_*.jpg.
+        """
+        name = self.source_combo.currentData() or ""
+        if not name:
+            return vpc.find_videos(run_dir), False
+        set_dir = run_dir / name
+        clips = (
+            sorted(
+                d
+                for d in set_dir.iterdir()
+                if d.is_dir() and vpc.find_frames(d)
+            )
+            if set_dir.is_dir()
+            else []
+        )
+        return clips, True
+
     def _load_run_dir(self) -> None:
         """Rebuild the clip list, batches and browse pane for the run dir."""
+        if self._suppress_load:
+            return  # programmatic set-picker nudge; the caller loads
         run_dir = self.current_run_dir()
         if run_dir is None:
             self.clip_list.clear()
             self._clips_all = []
+            self._frames_only = False
             self.clip_count_label.setText("no valid run dir")
             self.batch_table.setRowCount(0)
             self.browse_pane.set_run_dir(None)
             return
-        self._clips_all = vpc.find_videos(run_dir)
+        self._clips_all, frames_only = self._discover_clips(run_dir)
+        self._frames_only = frames_only
         self.clip_list.clear()
         for c in self._clips_all:
-            item = QTreeWidgetItem([c.parent.name])
+            item = QTreeWidgetItem([clip_key(c)])
             item.setCheckState(0, Qt.CheckState.Checked)
             item.setData(0, Qt.ItemDataRole.UserRole, str(c))
             self.clip_list.addTopLevelItem(item)
-        self.clip_count_label.setText(f"{len(self._clips_all)} clips found")
+        if frames_only and not self._clips_all:
+            name = self.source_combo.currentData() or ""
+            self.clip_count_label.setText(f"no {name}/ set found in run dir")
+        elif frames_only:
+            self.clip_count_label.setText(
+                f"{len(self._clips_all)} clips found "
+                "(frame-only set — use frames or sheet input mode)"
+            )
+        else:
+            self.clip_count_label.setText(
+                f"{len(self._clips_all)} clips found"
+            )
         self._refresh_batches()
-        self.browse_pane.set_run_dir(run_dir)
+        self.browse_pane.set_run_dir(run_dir, self.source_combo.currentData())
 
     def _checked_clips(self) -> list[Path]:
         """The clips whose rows are checked, in list order."""
@@ -360,27 +471,81 @@ class AnalyzeTab(QWidget):
             )
             item.setCheckState(0, new_state)
 
-    # -- model list ----------------------------------------------------
+    # -- backend / model list ------------------------------------------
 
-    def _refresh_models(self) -> None:
-        """Query the endpoint's /models and refill the model combo."""
-        endpoint = self.endpoint_edit.text().strip() or cc.DEFAULT_ENDPOINT
-        headers = BatchWorker.headers_for(
-            {"api_key": self.key_edit.text().strip() or None}
-        )
-        ids = cc.detect_loaded_model(endpoint, headers)
+    def _on_backend_changed(self, _index: int) -> None:
+        """Swap endpoint/model/key hints when the backend changes.
+
+        A field is only touched while it still holds the other backend's
+        default (or is blank), so a user's custom value is never clobbered.
+        """
+        gemini = self.backend_combo.currentData() == "gemini"
+        ep = self.endpoint_edit.text().strip()
+        if gemini:
+            if not ep or ep == cc.DEFAULT_ENDPOINT:
+                self.endpoint_edit.setText(cc.GEMINI_ENDPOINT)
+            self.key_edit.setPlaceholderText("blank = $GEMINI_API_KEY or .env")
+            self.model_combo.setPlaceholderText(
+                f"blank = {cc.GEMINI_DEFAULT_MODEL}"
+            )
+            # Show the known free-tier models without a network request; the
+            # Refresh button fetches the full live list on demand. Only touch
+            # the combo while it doesn't already hold Gemini models, so a
+            # prior static fill or live fetch (or typed value) is preserved.
+            items = [
+                self.model_combo.itemText(i)
+                for i in range(self.model_combo.count())
+            ]
+            if not any(i in cc.GEMINI_MODELS for i in items):
+                self._populate_model_combo(
+                    cc.GEMINI_MODELS, cc.GEMINI_DEFAULT_MODEL
+                )
+        else:
+            if not ep or ep == cc.GEMINI_ENDPOINT:
+                self.endpoint_edit.setText(cc.DEFAULT_ENDPOINT)
+            self.key_edit.setPlaceholderText("blank = $OPENAI_API_KEY or .env")
+            self.model_combo.setPlaceholderText(
+                "blank = currently loaded model on server"
+            )
+
+    def _populate_model_combo(
+        self, ids: list[str] | tuple[str, ...], default: str | None
+    ) -> None:
+        """Refill the model combo, preserving current text if possible.
+
+        No signals are wired here, so a plain clear/re-add is safe.
+        """
         current = self.model_combo.currentText().strip()
-        # no signals on this combo, so a plain clear/re-add is safe
         self.model_combo.clear()
         for i in ids:
             self.model_combo.addItem(i)
-        if current:
-            idx = self.model_combo.findText(current)
-            self.model_combo.setCurrentIndex(idx if idx >= 0 else -1)
-            if idx < 0:
-                self.model_combo.setEditText(current)
-        model_list = ", ".join(ids) if ids else "(none loaded)"
-        self._log(f"models on {endpoint}: {model_list}")
+        target = current or default or ""
+        idx = self.model_combo.findText(target) if target else -1
+        if idx >= 0:
+            self.model_combo.setCurrentIndex(idx)
+        elif current:
+            self.model_combo.setEditText(current)
+
+    def _refresh_models(self) -> None:
+        """Fetch the active backend's FULL model list (network) and refill."""
+        backend = self.backend_combo.currentData() or "openai"
+        key_text = self.key_edit.text().strip() or None
+        if backend == "gemini":
+            endpoint = self.endpoint_edit.text().strip() or cc.GEMINI_ENDPOINT
+            ids = cc.detect_gemini_models(
+                endpoint, cc.resolve_gemini_key(key_text)
+            )
+            label = f"Gemini models on {endpoint}"
+            default_model: str | None = cc.GEMINI_DEFAULT_MODEL
+        else:
+            endpoint = self.endpoint_edit.text().strip() or cc.DEFAULT_ENDPOINT
+            headers = BatchWorker.headers_for({"api_key": key_text})
+            ids = cc.detect_loaded_model(endpoint, headers)
+            label = f"models on {endpoint}"
+            default_model = None
+        self._populate_model_combo(ids, default_model)
+        model_list = ", ".join(ids) if ids else "(none)"
+        self._log(f"{label}: {model_list}")
 
     def _pick_prompt(self) -> None:
         """Open a file dialog for the system prompt file."""
@@ -407,6 +572,14 @@ class AnalyzeTab(QWidget):
         if not clips:
             QMessageBox.warning(
                 self, "No clips", "Check at least one clip to classify."
+            )
+            return None, None
+        if self._frames_only and self.mode_combo.currentText() == "video":
+            QMessageBox.warning(
+                self,
+                "Video mode unavailable",
+                "The selected clip set has no video files — use the frames "
+                "or sheet input mode.",
             )
             return None, None
 
@@ -442,10 +615,17 @@ class AnalyzeTab(QWidget):
             or self.prompt_combo.currentText().strip()
             or str(cc.DEFAULT_PROMPT_FILE)
         )
+        backend = self.backend_combo.currentData() or "openai"
+        if backend == "gemini":
+            ep_default = cc.GEMINI_ENDPOINT
+            model_default = cc.GEMINI_DEFAULT_MODEL
+        else:
+            ep_default = cc.DEFAULT_ENDPOINT
+            model_default = None
         settings = {
-            "endpoint": self.endpoint_edit.text().strip()
-            or cc.DEFAULT_ENDPOINT,
-            "model": self.model_combo.currentText().strip() or None,
+            "backend": backend,
+            "endpoint": self.endpoint_edit.text().strip() or ep_default,
+            "model": self.model_combo.currentText().strip() or model_default,
             "api_key": self.key_edit.text().strip() or None,
             "mode": self.mode_combo.currentText(),
             "fps": self.fps_spin.value(),
@@ -467,11 +647,15 @@ class AnalyzeTab(QWidget):
         """Rebuild the batch table from the run dir's stored batches."""
         run_dir = self.current_run_dir()
         rows = list_batches(run_dir) if run_dir else []
+        self._batch_rows = rows
         self.batch_table.setRowCount(len(rows))
         for r, row in enumerate(rows):
+            status = row["status"]
+            if status == "done" and row.get("n_pending"):
+                status += f" ({row['n_pending']} errored)"
             texts = [
                 row["id"],
-                row["status"],
+                status,
                 f"{row['done']}/{row['total']}",
                 row["model"] or "auto",
                 row["updated_at"],
@@ -492,9 +676,26 @@ class AnalyzeTab(QWidget):
         )
 
     def _on_batch_row_selected(self) -> None:
-        """Mirror the selected batch into the browse pane's overrides."""
+        """Mirror the selected batch into the browse pane and clip source."""
         batch_id, _status = self._selected_batch_row()
+        # source first: a source change reloads the browse pane, which
+        # resets its batch pick, so the pick must be applied afterwards
+        self._sync_source_to_batch(batch_id)
         self.browse_pane.set_batch_id(batch_id)
+
+    def _sync_source_to_batch(self, batch_id: str | None) -> None:
+        """Point the clip source combo at the selected batch's clip set."""
+        if batch_id is None:
+            return
+        clip_set = ""
+        for row in self._batch_rows:
+            if row.get("id") == batch_id:
+                clip_set = row.get("clip_set") or ""
+                break
+        target = self.source_combo.findData(clip_set)
+        target = max(target, 0)
+        if target != self.source_combo.currentIndex():
+            self.source_combo.setCurrentIndex(target)
 
     def _update_action_buttons(self) -> None:
         """Enable/disable Pause and Resume from the current state.
@@ -502,14 +703,50 @@ class AnalyzeTab(QWidget):
         Pause needs a live running worker. Resume works on a paused live
         batch, or on a selected row left over from an earlier session —
         status 'paused' (clean stop) or 'running' (app closed mid-batch).
+        A 'done' batch that still holds errored clips (transient 5xx that
+        outlasted the retry passes) is resumable too, so one 503 never
+        costs a full re-run.
         """
         worker = self._worker
         running = worker is not None and worker.isRunning()
         paused = running and self._paused
         self.pause_btn.setEnabled(running and not paused)
         _bid, status = self._selected_batch_row()
-        resumable = status in ("paused", "running")
+        r = self.batch_table.currentRow()
+        errored_done = (
+            (status or "").startswith("done")
+            and 0 <= r < len(self._batch_rows)
+            and self._batch_rows[r].get("n_pending", 0) > 0
+        )
+        resumable = status in ("paused", "running") or errored_done
         self.resume_btn.setEnabled(paused or (not running and resumable))
+        self.del_batch_btn.setEnabled(r >= 0)
+
+    def _delete_selected_batch(self) -> None:
+        """Delete the selected batch's state and overrides, after asking."""
+        batch_id, _status = self._selected_batch_row()
+        run_dir = self.current_run_dir()
+        if batch_id is None or run_dir is None:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Delete batch",
+            f"Delete batch {batch_id} and its overrides? "
+            "The clips and results files stay on disk.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        bdir = run_dir / BATCHES_DIRNAME
+        for suffix in (".json", ".overrides.json"):
+            p = bdir / f"{batch_id}{suffix}"
+            if p.is_file():
+                p.unlink()
+        self.browse_pane.set_batch_id(None)
+        self._refresh_batches()
+        self.browse_pane.refresh_results(force=True)
+        self._update_action_buttons()
 
     # -- actions --------------------------------------------------------
 
@@ -518,23 +755,29 @@ class AnalyzeTab(QWidget):
         settings, clips = self._collect_settings()
         if settings is None or clips is None:
             return
+        backend = settings["backend"]
         model = settings["model"]
         source = "flag"
         if not model:
-            headers = BatchWorker.headers_for(settings)
-            loaded = cc.detect_loaded_model(settings["endpoint"], headers)
-            if loaded:
-                model = loaded[0]
-                source = f"loaded from server ({len(loaded)} loaded)"
+            if backend == "gemini":
+                model = cc.GEMINI_DEFAULT_MODEL
+                source = f"default ({cc.GEMINI_DEFAULT_MODEL})"
             else:
-                model = cc.DEFAULT_MODEL
-                source = "default (no loaded model detected; fallback)"
+                headers = BatchWorker.headers_for(settings)
+                loaded = cc.detect_loaded_model(settings["endpoint"], headers)
+                if loaded:
+                    model = loaded[0]
+                    source = f"loaded from server ({len(loaded)} loaded)"
+                else:
+                    model = cc.DEFAULT_MODEL
+                    source = "default (no loaded model detected; fallback)"
         ct_kwargs, top = vpc.resolve_thinking(settings["thinking"])
         ns = BatchWorker.namespace_for({**settings, "model": model})
         dry = {
             "n_clips": len(clips),
             "clips": [str(c) for c in clips],
             "settings": {
+                "backend": backend,
                 "endpoint": settings["endpoint"],
                 "model": model,
                 "model_source": source,
@@ -543,7 +786,11 @@ class AnalyzeTab(QWidget):
                 "temperature": settings["temperature"],
                 "max_tokens": cc.resolved_max_tokens(ns),
                 "thinking_level": settings["thinking"],
-                "chat_template_kwargs": ct_kwargs,
+                **(
+                    {"chat_template_kwargs": ct_kwargs}
+                    if backend == "openai" and ct_kwargs
+                    else {}
+                ),
                 **top,
                 "concurrency": settings["concurrency"],
                 "system_prompt_file": str(settings["system_prompt"]),
@@ -692,17 +939,20 @@ class AnalyzeTab(QWidget):
         self.start_btn.setEnabled(True)
         self.dry_btn.setEnabled(True)
         self.progress.setFormat("%p%")
+        elapsed = summary.get("elapsed_s")
+        took = f" in {format_duration(elapsed)}" if elapsed else ""
         if summary.get("status") == "done":
             n_done = summary["n_done"]
             total = summary["total"]
             self._log(
-                f"batch complete: {n_done}/{total} clips — results written."
+                f"batch complete: {n_done}/{total} clips{took} — "
+                f"results written."
             )
         elif summary.get("status") == "paused":
             n_done = summary.get("n_done", "?")
             total = summary.get("total", "?")
             self._log(
-                f"batch stopped: {n_done}/{total} clips done — "
+                f"batch stopped: {n_done}/{total} clips done{took} — "
                 f"resumable from the batch table."
             )
         else:

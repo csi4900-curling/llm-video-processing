@@ -14,3 +14,14 @@ media/*
 runs/*
 !media/.gitkeep
 !runs/.gitkeep
+
+# personal notes/tracking
+TODO.md
+notes/
+
+# YOLO model and datasets
+yolo
+yolov8n.pt
+
+# agent session config
+.qwen/

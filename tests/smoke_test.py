@@ -20,7 +20,8 @@ from typing import ClassVar
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+SRC_DIR = PROJECT_ROOT / "src"
+sys.path.insert(0, str(SRC_DIR))
 
 from pydantic import ValidationError  # noqa: E402
 
@@ -188,7 +189,7 @@ def main() -> None:
         run(
             [
                 sys.executable,
-                str(PROJECT_ROOT / "preprocess_video.py"),
+                str(SRC_DIR / "preprocess_video.py"),
                 str(src),
                 "--output-dir",
                 str(tmp),
@@ -224,7 +225,7 @@ def main() -> None:
         run(
             [
                 sys.executable,
-                str(PROJECT_ROOT / "preprocess_video.py"),
+                str(SRC_DIR / "preprocess_video.py"),
                 str(run_dir),
                 "--fps",
                 "4",
@@ -380,7 +381,7 @@ def main() -> None:
         run(
             [
                 sys.executable,
-                str(PROJECT_ROOT / "classify_curling.py"),
+                str(SRC_DIR / "classify_curling.py"),
                 str(run_dir),
                 "--endpoint",
                 f"http://127.0.0.1:{port}/v1",
@@ -473,7 +474,7 @@ def main() -> None:
         run(
             [
                 sys.executable,
-                str(PROJECT_ROOT / "classify_curling.py"),
+                str(SRC_DIR / "classify_curling.py"),
                 str(run_dir),
                 "--endpoint",
                 f"http://127.0.0.1:{port}/v1",
@@ -531,7 +532,7 @@ def main() -> None:
         r = subprocess.run(
             [
                 sys.executable,
-                str(PROJECT_ROOT / "classify_curling.py"),
+                str(SRC_DIR / "classify_curling.py"),
                 str(run_dir),
                 "--endpoint",
                 f"http://127.0.0.1:{port}/v1",
@@ -547,13 +548,13 @@ def main() -> None:
         s = dry["settings"]
         check(
             "dry-run defaults: thinking on, temp+max_tokens omitted, "
-            "frames @1fps, loaded model",
+            "sheet @1fps, loaded model",
             cond=(
                 dry["n_clips"] == 3
                 and s["thinking_level"] == "on"
                 and s["temperature"] is None
                 and s["max_tokens"] is None
-                and s["mode"] == "frames"
+                and s["mode"] == "sheet"
                 and s["fps"] == 1.0
                 and s["model"] == "loaded-stub-model"
             ),
@@ -575,7 +576,7 @@ def main() -> None:
         run(
             [
                 sys.executable,
-                str(PROJECT_ROOT / "classify_curling.py"),
+                str(SRC_DIR / "classify_curling.py"),
                 str(run_dir),
                 "--endpoint",
                 f"http://127.0.0.1:{port2}/v1",

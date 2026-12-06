@@ -1,8 +1,12 @@
 """Split-view clip/frame browser with throw labeling (used in the Analyze tab).
 
-Left:  clip list with model verdict (after overrides) and your label.
+Left:  clip list with model verdict (after overrides) and your label. The
+       clips are either the run dir's original video clips or one of the
+       frame-only sets (condensed/, cut_clips_final/, cut_clips_merged_beta/),
+       selected via set_run_dir(path, clip_source).
 Right: video player / enlarged frame, filmstrip of the clip's frames, and a
-       details panel (model reason/description).
+       details panel (model reason/description). Frame-only clips have no
+       video — only the filmstrip and details apply to them.
 
 Your labels are personal reference only and default to no-throw; they are
 stored in <run dir>/labels.json (throws only). Overriding the *model's*
@@ -162,8 +166,13 @@ class BrowsePane(QWidget):
 
     # -- loading -------------------------------------------------------
 
-    def set_run_dir(self, path: Path | None) -> None:
-        """Load a run dir: rebuild the clip list and start a results load."""
+    def set_run_dir(self, path: Path | None, clip_source: str = "") -> None:
+        """Load a run dir: rebuild the clip list and start a results load.
+
+        ``clip_source`` picks which clips to show: "" (default) = video files
+        anywhere under the run dir; otherwise the subdirs of
+        <run>/<clip_source>/ that contain frame_*.jpg.
+        """
         self._load_gen += 1  # invalidate any in-flight loader result
         self._run_dir = (
             Path(path) if path is not None and Path(path).is_dir() else None
@@ -178,7 +187,7 @@ class BrowsePane(QWidget):
             self._clips = []
             self.label_hint.setText("")
             return
-        self._clips = vpc.find_videos(self._run_dir)
+        self._clips = self._discover_clips(clip_source)
         self._labels = load_labels(self._run_dir)
         self._overrides = load_overrides(self._run_dir, self._batch_id)
         for clip in self._clips:
@@ -198,11 +207,28 @@ class BrowsePane(QWidget):
         self._update_stats()
         self._start_loader(force=True)
 
-    def set_batch_id(self, batch_id: str | None) -> None:
-        """Apply a specific batch's overrides to the effective-verdict column.
+    def _discover_clips(self, clip_source: str) -> list[Path]:
+        """The pane's clips for the selected source (mirrors AnalyzeTab)."""
+        run_dir = self._run_dir
+        if run_dir is None:
+            return []
+        if not clip_source:
+            return vpc.find_videos(run_dir)
+        set_dir = run_dir / clip_source
+        if not set_dir.is_dir():
+            return []
+        return sorted(
+            d for d in set_dir.iterdir() if d.is_dir() and vpc.find_frames(d)
+        )
 
-        Called when a batch row is selected in the Analyze tab. ``None`` means
-        "no specific batch" (falls back to run-level / newest-batch overrides).
+    def set_batch_id(self, batch_id: str | None) -> None:
+        """Show a specific batch's model answers + overrides in the pane.
+
+        Called when a batch row is selected in the Analyze tab: both the
+        model-verdict column and the override marks follow the pick, so
+        several batches can be reviewed one after another. ``None`` means
+        "no specific batch" (falls back to the newest results source and
+        run-level overrides).
         """
         if self._batch_id == batch_id:
             return
@@ -211,6 +237,7 @@ class BrowsePane(QWidget):
             return
         self._overrides = load_overrides(self._run_dir, self._batch_id)
         self._apply_updates()
+        self._start_loader(force=True)
 
     def refresh_results(self, *, force: bool = False) -> None:
         """Re-read model results + overrides (call as batches progress/finish).
@@ -254,7 +281,7 @@ class BrowsePane(QWidget):
                 self._pending_force = False
                 self._start_loader(force=True)
 
-        loader = ResultsLoader(self._run_dir)
+        loader = ResultsLoader(self._run_dir, self._batch_id)
         loader.loaded.connect(on_loaded)
         self._loader = loader
         loader.start()
@@ -325,13 +352,17 @@ class BrowsePane(QWidget):
         )
 
     def _update_stats(self) -> None:
-        """recall/precision from raw model verdicts, labels and overrides."""
+        """recall/precision from raw model verdicts and your labels."""
         verdicts = {
             k: (r or {}).get("is_curling_throw")
             for k, r in self._results.items()
         }
-        m = compute_metrics(verdicts, self._labels, self._overrides)
-        self.stats_label.setText(format_metrics(m))
+        m = compute_metrics(verdicts, self._labels)
+        text = format_metrics(m)
+        if self._source:
+            # which results the verdict column / metrics come from
+            text += f"   · {self._source}"
+        self.stats_label.setText(text)
 
     # -- selection / preview ---------------------------------------------
 
@@ -340,14 +371,28 @@ class BrowsePane(QWidget):
         item = self.clip_list.currentItem()
         return Path(item.data(0, Qt.ItemDataRole.UserRole)) if item else None
 
+    @staticmethod
+    def _preview_video(clip_dir: Path) -> Path | None:
+        """The set's GUI preview cut for a frame-only clip, if built."""
+        p = clip_dir.parent / ".preview" / f"{clip_dir.name}.mp4"
+        return p if p.is_file() else None
+
     def _on_selection(self) -> None:
         """Load the selected clip into the player, filmstrip and details."""
         clip = self._current_clip()
         if clip is None:
             return
         self._stack.setCurrentIndex(0)
-        self.player.load(clip)
-        frames = vpc.find_frames(clip.parent)
+        if clip.is_file():
+            self.player.load(clip)
+        else:
+            # frame-only sets pass the clip dir itself as the "clip"; play
+            # its preview cut (built from the scenedetect interval) if one
+            # exists — GUI playback only, never model input
+            preview = self._preview_video(clip)
+            if preview is not None:
+                self.player.load(preview)
+        frames = vpc.find_frames(clip if clip.is_dir() else clip.parent)
         self.frames_strip.set_frames(frames)
         self._show_details(clip)
 
@@ -366,6 +411,14 @@ class BrowsePane(QWidget):
         key = clip_key(clip)
         rec = self._results.get(key)
         parts = [f"<b>{html.escape(key)}</b>"]
+        if clip.is_dir():
+            has_preview = self._preview_video(clip) is not None
+            parts.append(
+                "frame-only clip — preview cut playing above (the model "
+                "sees the frames, not this video)"
+                if has_preview
+                else "frame-only clip (no preview cut — use the filmstrip)"
+            )
         label_text = "THROW" if self._labels.get(key) else "no-throw (default)"
         parts.append(f"my label: <b>{label_text}</b>")
         if rec is None:

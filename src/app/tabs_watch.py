@@ -7,7 +7,11 @@ Overrides persist to <run dir>/overrides.json.
 
 Throw timestamps come from the clip index: start = clip_index * clip_length
 (clip_007 -> 7 x 5s = 35s). The clip length is read from run_info.json when
-present (GUI-created run dirs), otherwise set it in the spin box.
+present (GUI-created run dirs), otherwise set it in the spin box. Results
+keyed by c_NNN (the frame-only sets) are placed via the set's manifest.json
+source_frames, so batch runs over cut_clips_final/ mark the timeline too —
+and while such a batch is active ONLY its set's clips are shown; the
+run dir's root-level original clips stay hidden (and vice versa).
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ from app.batch import (
     compute_metrics,
     effective_verdict,
     format_metrics,
+    frame_set_intervals,
     latest_results_map,
     list_batches,
     load_batch,
@@ -277,19 +282,43 @@ class WatchTab(QWidget):
                 self, "No run dir", f"Not a directory:\n{run_dir}"
             )
             return
+        try:
+            self._load_data(video, run_dir)
+        except Exception as e:  # noqa: BLE001 — a failure must be visible
+            self.status_label.setText(f"load failed: {e}")
+            QMessageBox.critical(self, "Load failed", str(e))
+
+    def _build_entries(
+        self, run_dir: Path, results: dict[str, dict], clip_length: float
+    ) -> list[dict]:
+        """One entry per reviewable clip, in source-video time order.
+
+        A batch over a frame-only set (results keyed by c_NNN) shows ONLY
+        those clips — placed via the set manifest's source_frames — while
+        the run dir's root-level original clips stay hidden (user-specified
+        2026-11-21: don't mix cut_clips_final results with the unprocessed
+        clips). Otherwise the original video clips are listed.
+        """
+        intervals = frame_set_intervals(run_dir)
+        c_keys = [k for k in results if k in intervals]
+        if c_keys:
+            entries = []
+            for key in c_keys:
+                rec = results[key]
+                start_ms, _set_name = intervals[key]
+                entries.append(
+                    {
+                        "key": key,
+                        "clip": run_dir,
+                        "start_ms": start_ms,
+                        "rec": rec,
+                        "eff": effective_verdict(rec, self._overrides, key),
+                        "overridden": key in self._overrides,
+                    }
+                )
+            return sorted(entries, key=lambda e: e["start_ms"])
 
         clips = vpc.find_videos(run_dir)
-        if not clips:
-            QMessageBox.warning(
-                self, "No clips", f"No video files under:\n{run_dir}"
-            )
-            return
-
-        self._setup_batches(run_dir)
-        _source, results, self._overrides = self._batch_data(
-            run_dir, self._batch_id
-        )
-        clip_length = self.clip_spin.value()
 
         def sort_key(c: Path) -> tuple[bool, int, str]:
             idx = clip_index(c)
@@ -312,7 +341,22 @@ class WatchTab(QWidget):
                     "overridden": key in self._overrides,
                 }
             )
-        entries.sort(key=lambda e: e["start_ms"])
+        return sorted(entries, key=lambda e: e["start_ms"])
+
+    def _load_data(self, video: Path, run_dir: Path) -> None:
+        """The actual load; called from _load so errors surface visibly."""
+        self._setup_batches(run_dir)
+        _source, results, self._overrides = self._batch_data(
+            run_dir, self._batch_id
+        )
+        clip_length = self.clip_spin.value()
+
+        entries = self._build_entries(run_dir, results, clip_length)
+        if not entries:
+            QMessageBox.warning(
+                self, "No clips", f"No video files under:\n{run_dir}"
+            )
+            return
         self._entries = entries
         self._throws = [e for e in entries if e["eff"] is True]
 
@@ -328,7 +372,14 @@ class WatchTab(QWidget):
         self.timeline.set_range(duration_ms)
         self._rebuild_markers()
         self._populate_table()
-        self._set_status_line(entries)
+        if not any(e["rec"] for e in entries):
+            # obvious feedback: nothing to show until a batch has run
+            self.status_label.setText(
+                f"loaded {len(entries)} clips — no model results yet "
+                "(run a batch in Analyze & Label first)"
+            )
+        else:
+            self._set_status_line(entries)
         self._update_stats()
 
     # -- batch selection -------------------------------------------------
@@ -392,23 +443,22 @@ class WatchTab(QWidget):
         """Switch the active batch: swap its results + overrides in place.
 
         The video is NOT reloaded — only the model records and overrides are
-        swapped, then markers/table/status/stats are rebuilt from the new data.
+        swapped, then entries/markers/table/status/stats are rebuilt. The
+        entry SET may change too: a frame-set batch shows c_NNN clips (the
+        root-level originals hidden), an original-clips batch shows those.
         """
         if self._populating or not self._entries:
             # programmatic fill (or nothing loaded yet) — _load handles it
             return
         run_dir = Path(self.run_edit.text().strip()).expanduser()
         i = self.batch_combo.currentIndex()
-        self._batch_id = (
-            self.batch_combo.currentData() if i >= 0 else None
-        )
+        self._batch_id = self.batch_combo.currentData() if i >= 0 else None
         _source, results, self._overrides = self._batch_data(
             run_dir, self._batch_id
         )
-        for e in self._entries:
-            e["rec"] = results.get(e["key"])
-            e["overridden"] = e["key"] in self._overrides
-            e["eff"] = effective_verdict(e["rec"], self._overrides, e["key"])
+        self._entries = self._build_entries(
+            run_dir, results, self.clip_spin.value()
+        )
         self._throws = [e for e in self._entries if e["eff"] is True]
         self._rebuild_markers()
         self._populate_table()
@@ -580,8 +630,10 @@ class WatchTab(QWidget):
         self.overrides_changed.emit()
 
     def _update_stats(self) -> None:
-        """Recall (vs your labels) / precision (vs overrides), raw verdicts.
+        """Recall (vs your labels) / precision, raw model verdicts.
 
+        Precision = model-yes clips that carry a throw label over ALL
+        model-yes clips (an unlabeled model-yes is a false positive).
         Only clips that HAVE a record count as classified; the rest stay
         'pending' in recall (same semantics as the browse pane).
         """
@@ -592,7 +644,7 @@ class WatchTab(QWidget):
             for e in self._entries
             if e["rec"]
         }
-        m = compute_metrics(verdicts, labels, self._overrides)
+        m = compute_metrics(verdicts, labels)
         self.stats_label.setText(format_metrics(m))
 
     def refresh_stats(self) -> None:

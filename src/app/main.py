@@ -2,7 +2,8 @@
 """PySide6 GUI for the video processing pipeline.
 
 Tabs:
-  Preprocess — pick a video, one click: split into clips + extract frames.
+  Preprocess — pick a video, one click: split + frames + cut_clips_final
+               (YOLO boxes, scene cuts, stone gate) + contact sheets.
   Analyze    — classify clips via the local OpenAI-compatible endpoint; batches
                pause/resume across sessions (state in <run dir>/gui_batches/).
                The bottom half is the split-view clip/frame browser with your
@@ -12,7 +13,7 @@ Tabs:
                verdict per clip (<run dir>/overrides.json).
 
 Run from the project root:
-    python app/main.py        (or: python -m app.main)
+    python src/app/main.py    (or: python -m src.app.main)
 """
 
 from __future__ import annotations
@@ -110,9 +111,9 @@ class MainWindow(QMainWindow):
 
         self.watch_tab.overrides_changed.connect(on_overrides_changed)
 
-    def _on_run_ready(self, run_dir: str) -> None:
+    def _on_run_ready(self, run_dir: str, clip_source: str) -> None:
         """After preprocessing: prefill analyze + watch and jump to analyze."""
-        self.analyze_tab.set_run_dir_text(run_dir)
+        self.analyze_tab.set_run_dir_text(run_dir, clip_source)
         self.watch_tab.set_run_dir_text(run_dir)
         central = self.centralWidget()
         if isinstance(central, QTabWidget):

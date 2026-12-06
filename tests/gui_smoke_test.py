@@ -22,17 +22,22 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
+from unittest import mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+SRC_DIR = PROJECT_ROOT / "src"
+sys.path.insert(0, str(SRC_DIR))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QTabWidget  # noqa: E402
+from PySide6.QtWidgets import QApplication, QPushButton, QTabWidget  # noqa: E402
 
+import classify_curling as cc  # noqa: E402
+from app import batch as batch_mod  # noqa: E402
+from app import tabs_analyze as analyze_mod  # noqa: E402
 from app.batch import (  # noqa: E402
     BatchState,
     BatchWorker,
@@ -89,6 +94,7 @@ class StubHandler(BaseHTTPRequestHandler):
     request_count: ClassVar[int] = 0
     loaded_models: ClassVar[list[str]] = ["loaded-stub-model"]
     delay: ClassVar[float] = 0.0
+    fail_times: ClassVar[int] = 0  # first N POSTs answer 503
 
     def do_GET(self) -> None:
         """Serve /v1/models; everything else is a 404."""
@@ -109,6 +115,9 @@ class StubHandler(BaseHTTPRequestHandler):
         # drain the request body (required for correct keep-alive handling)
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         type(self).request_count += 1
+        if type(self).request_count <= type(self).fail_times:
+            self._send(503, {"error": {"message": "stub: high demand"}})
+            return
         if type(self).delay:
             time.sleep(type(self).delay)
         answer = json.dumps(
@@ -137,6 +146,77 @@ class StubHandler(BaseHTTPRequestHandler):
                     "prompt_tokens": 111,
                     "completion_tokens": 22,
                     "total_tokens": 133,
+                },
+            },
+        )
+
+    def _send(self, code: int, obj: dict) -> None:
+        """Send a JSON response with the given HTTP status code."""
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        """Silence per-request logging."""
+
+
+class GeminiStubHandler(BaseHTTPRequestHandler):
+    """Stub Gemini v1beta server (generateContent + /models).
+
+    Answers every generateContent call with a fixed yes-throw JSON verdict in
+    Gemini's response shape, and records whether the x-goog-api-key header was
+    seen so the test can prove the Gemini path (not OpenAI) was taken.
+    """
+
+    request_count: ClassVar[int] = 0
+    saw_api_key: ClassVar[bool] = False
+    models: ClassVar[list[str]] = ["gemini-stub-flash"]
+
+    def do_GET(self) -> None:
+        """Serve /v1beta/models; everything else is a 404."""
+        if self.path.startswith("/v1beta/models"):
+            data = {
+                "models": [{"name": f"models/{m}"} for m in type(self).models]
+            }
+            self._send(200, data)
+            return
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self) -> None:
+        """Answer generateContent with a fixed yes-throw judgment."""
+        # drain the request body (required for correct keep-alive handling)
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        type(self).request_count += 1
+        if self.headers.get("x-goog-api-key"):
+            type(self).saw_api_key = True
+        answer = json.dumps(
+            {
+                "is_curling_throw": True,
+                "confidence": 0.91,
+                "reason": "stub: throw visible",
+                "description": "stub clip",
+            }
+        )
+        self._send(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": answer}],
+                        },
+                        "finishReason": "STOP",
+                        "index": 0,
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 1234,
+                    "candidatesTokenCount": 56,
+                    "totalTokenCount": 1290,
                 },
             },
         )
@@ -298,7 +378,7 @@ def main() -> None:
             "timeout": 30.0,
             "retries": 1,
             "system_prompt": str(
-                PROJECT_ROOT / "prompts" / "wheelchair_curling.md"
+                SRC_DIR / "prompts" / "scenedetect_throws.md"
             ),
         }
         state = BatchState("test_batch", run_dir, settings, clips)
@@ -402,21 +482,23 @@ def main() -> None:
             detail=f"{load_overrides(run_dir)}",
         )
 
-        # ---- metrics (recall vs labels, precision vs overrides) ----- #
+        # ---- metrics (recall vs labels, precision vs labels) -------- #
         print("[4b] compute_metrics ...")
         verdicts = {"a": True, "b": True, "c": False, "d": None}
-        # labeled throws: a (model yes), c (model no); b: confirmed false
-        # positive
+        # labeled throws: a (model yes), c (model no); b is model-yes
+        # WITHOUT a throw label -> false positive
         labels = {"a": True, "c": True}
-        ovr = {"b": {"verdict": False}}
-        m = compute_metrics(verdicts, labels, ovr)
+        m = compute_metrics(verdicts, labels)
         check(
             "recall = labeled throws model also said yes / all labeled",
             cond=m["recall_num"] == 1 and m["recall_den"] == 2,
             detail=f"m={m}",
         )
+        # precision = model-yes with a throw label / ALL model-yes: b is
+        # unlabeled so it counts against precision (the missed labeled
+        # throw c only affects recall)
         check(
-            "precision = model-yes minus overridden-to-no / model-yes",
+            "precision = labeled model-yes / all model-yes",
             cond=m["prec_num"] == 1 and m["prec_den"] == 2,
             detail=f"m={m}",
         )
@@ -428,11 +510,11 @@ def main() -> None:
         )
         check(
             "undefined metrics render dashes",
-            cond="—" in format_metrics(compute_metrics({}, {}, {})),
+            cond="—" in format_metrics(compute_metrics({}, {})),
         )
         # partial-batch semantics: labeled throws without a record are
         # pending, not misses
-        m2 = compute_metrics({"a": True}, {"a": True, "z": True}, {})
+        m2 = compute_metrics({"a": True}, {"a": True, "z": True})
         check(
             "unclassified labeled throws are pending, not misses",
             cond=(
@@ -447,7 +529,7 @@ def main() -> None:
             cond="recall 1/1 (100%), 1 pending" in format_metrics(m2),
             detail=format_metrics(m2),
         )
-        empty_pending = compute_metrics({}, {"z": True}, {})
+        empty_pending = compute_metrics({}, {"z": True})
         check(
             "all-pending recall renders a dash + pending",
             cond="recall — (1 pending)" in format_metrics(empty_pending),
@@ -531,6 +613,41 @@ def main() -> None:
             cond=st3.status == "done" and len(st3.pending()) == 0,
         )
 
+        # ---- transient 5xx must not leave clips unclassified --------- #
+        print("[7b] Retry pass re-classifies transiently failed clips ...")
+        StubHandler.request_count = 0
+        StubHandler.fail_times = 1
+        batch_mod.RETRY_PASS_SECONDS = 0.2  # keep the pass wait short
+        st5 = BatchState(
+            "retry_run", run_dir, {**settings, "endpoint": ep}, clips
+        )
+        w5 = BatchWorker(st5)
+        w5.run()  # synchronous
+        StubHandler.fail_times = 0
+        batch_mod.RETRY_PASS_SECONDS = 60.0
+        check(
+            "transient 503 retried in a pass, not skipped",
+            cond=(
+                st5.status == "done"
+                and len(st5.pending()) == 0
+                and all(r["error"] is None for r in st5.results.values())
+            ),
+            detail=f"status={st5.status} results={st5.results}",
+        )
+        check(
+            "failed clip re-sent once more",
+            cond=StubHandler.request_count == 4,
+            detail=f"requests={StubHandler.request_count}",
+        )
+        check(
+            "elapsed time banked and persisted",
+            cond=(
+                st5.elapsed_s > 0
+                and load_batch(run_dir, "retry_run").elapsed_s > 0
+            ),
+            detail=f"elapsed={st5.elapsed_s}",
+        )
+
         # ---- pause / resume of a live worker ------------------------- #
         print("[8] BatchWorker pause/resume (live thread) ...")
         StubHandler.delay = 0.8
@@ -560,6 +677,92 @@ def main() -> None:
         )
         StubHandler.delay = 0.0
         server.shutdown()
+
+        # ---- BatchWorker vs Gemini stub: backend dispatch ------------ #
+        # Isolated run dir (tiny frame-only clips) so this batch's newer
+        # results can't displace the main run_dir's fixtures for the later
+        # browse/Watch checks.
+        print("[8b] BatchWorker Gemini backend (stub server) ...")
+        gdir = tmp / "gemini_run"
+        for i in range(3):
+            cd = gdir / f"clip_{i:03d}"
+            cd.mkdir(parents=True)
+            for fname in ("frame_0001.jpg", "frame_0002.jpg"):
+                (cd / fname).write_bytes(b"\xff\xd8\xff\xdb")
+        gclips = sorted(gdir.glob("clip_*"))
+        GeminiStubHandler.request_count = 0
+        GeminiStubHandler.saw_api_key = False
+        gserver, gport = make_stub(GeminiStubHandler)
+        gep = f"http://127.0.0.1:{gport}/v1beta"
+        gst = BatchState(
+            "gemini_run",
+            gdir,
+            {
+                **settings,
+                "backend": "gemini",
+                "endpoint": gep,
+                "model": "gemini-stub-flash",
+                "api_key": "test-gemini-key",
+            },
+            gclips,
+        )
+        gw = BatchWorker(gst)
+        gw.run()  # synchronous
+        check(
+            "gemini batch done",
+            cond=gst.status == "done",
+            detail=f"status={gst.status}",
+        )
+        check(
+            "gemini results parsed (all yes)",
+            cond=(
+                len(gst.results) == 3
+                and all(
+                    r["is_curling_throw"] is True for r in gst.results.values()
+                )
+            ),
+        )
+        check(
+            "gemini stub received x-goog-api-key",
+            cond=GeminiStubHandler.saw_api_key,
+        )
+        check(
+            "gemini sent one request per clip",
+            cond=GeminiStubHandler.request_count == 3,
+            detail=f"requests={GeminiStubHandler.request_count}",
+        )
+
+        # ---- paid-plan env var lifts the client-side limiter ---------- #
+        print("[8c] Gemini paid mode (GEMINI_PAID env) ...")
+        check(
+            "free mode enforces the RPM limiter by default",
+            cond=cc.gemini_limiter() is not None,
+        )
+        os.environ["GEMINI_PAID"] = "1"
+        check(
+            "paid mode drops the limiter (concurrency free)",
+            cond=cc.gemini_limiter() is None,
+        )
+        os.environ.pop("GEMINI_PAID", None)
+        check(
+            "limiter returns when paid mode off",
+            cond=cc.gemini_limiter() is not None,
+        )
+        gfinals = list(gdir.glob("results_*.json"))
+        check(
+            "gemini results JSON written with model name",
+            cond=(
+                len(gfinals) == 1 and "gemini-stub-flash" in gfinals[0].name
+            ),
+            detail=f"{gfinals}",
+        )
+        gdoc = json.loads(gfinals[0].read_text()) if gfinals else {}
+        check(
+            "gemini run metadata records backend",
+            cond=gdoc.get("run", {}).get("backend") == "gemini",
+            detail=f"backend={gdoc.get('run', {}).get('backend')}",
+        )
+        gserver.shutdown()
 
         # ---- latest_results_map source selection --------------------- #
         print("[9] latest_results_map ...")
@@ -619,14 +822,14 @@ def main() -> None:
             "browse labeling persisted",
             cond=load_labels(run_dir).get("clip_000") is True,
         )
-        # all 3 clips are model-yes here; clip_002's leftover override is
-        # verdict=True (not a false positive), so precision stays 3/3 and
-        # recall is 1/1
+        # all 3 clips are model-yes here; only clip_000 carries a throw
+        # label, so the two unlabeled model-yes clips are false positives:
+        # precision 1/3, recall 1/1
         check(
             "browse pane shows recall/precision",
             cond=(
                 "recall 1/1" in pane.stats_label.text()
-                and "precision 3/3" in pane.stats_label.text()
+                and "precision 1/3" in pane.stats_label.text()
             ),
             detail=pane.stats_label.text(),
         )
@@ -707,6 +910,33 @@ def main() -> None:
             "Resume disabled for a done batch",
             cond=not analyze.resume_btn.isEnabled(),
         )
+
+        # a done batch still holding errored clips stays resumable, so one
+        # transient 503 never costs a full re-run
+        full = load_batch(run_dir, "full_run")
+        first_key = clip_key(Path(full.clips[0]))
+        full.results[first_key]["error"] = "HTTP 503: stub"
+        full.save()
+        analyze._refresh_batches()
+        rows = {}
+        for r in range(analyze.batch_table.rowCount()):
+            it0 = analyze.batch_table.item(r, 0)
+            if it0 is not None:
+                rows[it0.text()] = r
+        analyze.batch_table.selectRow(rows["full_run"])
+        app.processEvents()
+        check(
+            "Resume enabled for a done batch with errored clips",
+            cond=analyze.resume_btn.isEnabled(),
+        )
+        full.results[first_key]["error"] = None
+        full.save()
+        analyze._refresh_batches()
+        rows = {}
+        for r in range(analyze.batch_table.rowCount()):
+            it0 = analyze.batch_table.item(r, 0)
+            if it0 is not None:
+                rows[it0.text()] = r
 
         # clicking Resume starts a fresh worker that finishes the 2 pending
         # clips
@@ -873,7 +1103,31 @@ def main() -> None:
         print("[11] Watch tab ...")
         watch = win.watch_tab
         save_overrides(run_dir, {})  # clear the override left by section [4]
-        # seed a batch state so the run dir has model results (2 yes, 1 no)
+        # a frame-only set manifest so c_NNN results can be placed on the
+        # timeline: windows start at (49-1)/4 s = 12 s and (61-1)/4 s = 15 s
+        set_dir = run_dir / "cut_clips_final"
+        set_dir.mkdir(parents=True, exist_ok=True)
+        (set_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "config": {"fps": 4},
+                    "windows": [
+                        {
+                            "clip": "c_001",
+                            "source_frames": list(range(49, 86, 4)),
+                        },
+                        {
+                            "clip": "c_002",
+                            "source_frames": list(range(61, 98, 4)),
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # two batches: one over the original video clips (2 yes, 1 no), one
+        # over the frame-only set (c_001 yes, c_002 no — newest, so it is
+        # the default selection on load)
         st5 = BatchState(
             "watch_seed", run_dir, {**settings, "endpoint": ep}, clips
         )
@@ -888,31 +1142,75 @@ def main() -> None:
             }
         st5.status = "done"
         st5.save()
-        # force watch_seed to be the newest batch: save() stamps second
-        # precision, and this run dir holds several batches from earlier
-        # sections, so without this the "newest" pick could be flaky.
-        p = run_dir / "gui_batches" / "watch_seed.json"
-        doc = json.loads(p.read_text())
-        doc["updated_at"] = "2099-01-01T00:00:00+00:00"
-        p.write_text(json.dumps(doc))
+        st7 = BatchState(
+            "cutset_batch", run_dir, {**settings, "endpoint": ep}, clips
+        )
+        for name, v in (("c_001", True), ("c_002", False)):
+            st7.results[name] = {
+                "clip": str(set_dir / name),
+                "is_curling_throw": v,
+                "confidence": 0.8,
+                "error": None,
+            }
+        st7.status = "done"
+        st7.save()
+        # save() stamps second-precision updated_at, and this run dir holds
+        # several batches from earlier sections, so force a deterministic
+        # recency order (cutset_batch newest -> default on load).
+        for pid, ts in [
+            ("watch_seed", "2098-01-01T00:00:00+00:00"),
+            ("cutset_batch", "2099-01-01T00:00:00+00:00"),
+        ]:
+            p = run_dir / "gui_batches" / f"{pid}.json"
+            doc = json.loads(p.read_text())
+            doc["updated_at"] = ts
+            p.write_text(json.dumps(doc))
 
         watch.set_run_dir_text(str(run_dir))
+        # frame-set batch is active: ONLY the c_NNN clips are shown — the
+        # root-level original clips stay hidden (user-specified)
         check(
-            "watch tab found clips + throws",
+            "frame-set batch shows only c_NNN clips (originals hidden)",
+            cond=(
+                len(watch._entries) == 2
+                and [e["key"] for e in watch._entries] == ["c_001", "c_002"]
+                and [t["key"] for t in watch._throws] == ["c_001"]
+            ),
+            detail=f"entries={[e['key'] for e in watch._entries]}",
+        )
+        check(
+            "c_NNN timestamps from the manifest (12 s / 15 s)",
+            cond=(
+                watch._entries[0]["start_ms"] == 12000
+                and watch._entries[1]["start_ms"] == 15000
+            ),
+            detail=f"starts={[e['start_ms'] for e in watch._entries]}",
+        )
+        check(
+            "timeline got the c_NNN marker",
+            cond=len(watch.timeline._markers) == 1,
+        )
+        check(
+            "watch tab: precision undefined until labels exist",
+            cond=(
+                "precision — (no labels yet)" in watch.stats_label.text()
+                and "no labels yet" in watch.stats_label.text()
+            ),
+            detail=watch.stats_label.text(),
+        )
+
+        # switch to the original-clips batch: the root-level clips come back
+        idx = watch.batch_combo.findData("watch_seed")
+        watch.batch_combo.setCurrentIndex(idx)
+        app.processEvents()
+        check(
+            "original-clips batch shows the root-level clips",
             cond=(
                 len(watch._entries) == 3
                 and [t["key"] for t in watch._throws]
                 == ["clip_000", "clip_001"]
             ),
             detail=f"throws={[t['key'] for t in watch._throws]}",
-        )
-        check(
-            "watch tab shows precision, recall undefined (no labels)",
-            cond=(
-                "precision 2/2" in watch.stats_label.text()
-                and "no labels yet" in watch.stats_label.text()
-            ),
-            detail=watch.stats_label.text(),
         )
         check(
             "throw timestamps = index * clip length",
@@ -925,13 +1223,30 @@ def main() -> None:
         )
         check("timeline got markers", cond=len(watch.timeline._markers) == 2)
 
+        # label one of the model-yes throws: precision counts a model-yes as
+        # true only when it carries a throw label (unlabeled clip_000 is the
+        # false positive -> 1/2), recall 1/1
+        save_labels(run_dir, {"clip_001": True})
+        watch.refresh_stats()
+        check(
+            "precision = labeled model-yes / all model-yes",
+            cond=(
+                "precision 1/2" in watch.stats_label.text()
+                and "recall 1/1" in watch.stats_label.text()
+            ),
+            detail=watch.stats_label.text(),
+        )
+
         # override clip_000 (model yes -> no): excluded from throws +
-        # timeline, and counts as a confirmed false positive -> precision
-        # drops to 1/2
+        # timeline; label-based precision is unaffected by overrides
         watch._cycle_override("clip_000")
+        # overrides are per-batch: the active batch is watch_seed (the
+        # newest batch's file would be empty)
         check(
             "override persisted",
-            cond=load_overrides(run_dir).get("clip_000", {}).get("verdict")
+            cond=load_overrides(run_dir, "watch_seed")
+            .get("clip_000", {})
+            .get("verdict")
             is False,
         )
         check(
@@ -939,7 +1254,7 @@ def main() -> None:
             cond=[t["key"] for t in watch._throws] == ["clip_001"],
         )
         check(
-            "precision reflects the false positive",
+            "precision unchanged by the override (labels decide)",
             cond="precision 1/2" in watch.stats_label.text(),
             detail=watch.stats_label.text(),
         )
@@ -963,7 +1278,7 @@ def main() -> None:
         watch._cycle_override("clip_000")  # now -> cleared
         check(
             "override cycled back to model",
-            cond="clip_000" not in load_overrides(run_dir),
+            cond="clip_000" not in load_overrides(run_dir, "watch_seed"),
         )
 
         # ---- Watch tab: play state across throw jumps + shortcuts --- #
@@ -1155,7 +1470,9 @@ def main() -> None:
         )
 
         # switch to the other batch: the throws swap in place (no reload)
-        watch.batch_combo.setCurrentIndex(watch.batch_combo.findData("alt_one"))
+        watch.batch_combo.setCurrentIndex(
+            watch.batch_combo.findData("alt_one")
+        )
         app.processEvents()
         check(
             "switching batch swaps the throws",
@@ -1168,9 +1485,9 @@ def main() -> None:
         check(
             "override stored on the active batch only",
             cond=(
-                load_overrides(run2, "alt_one").get("clip_000", {}).get(
-                    "verdict"
-                )
+                load_overrides(run2, "alt_one")
+                .get("clip_000", {})
+                .get("verdict")
                 is False
                 and load_overrides(run2, "alt_two") == {}
             ),
@@ -1234,6 +1551,180 @@ def main() -> None:
                 f"btn={vp._btn.text()!r} pos={vp.position_ms()} "
                 f"dur={vp.duration_ms()}"
             ),
+        )
+
+        # ---- batch row drives the clip source; delete a batch ---------- #
+        print("[13] Batch selection syncs clip source; delete batch ...")
+        sdir = run_dir / "cut_clips_final"
+        # real clip dirs (with a frame) so clip_key() keys records by dir
+        for name in ("c_001", "c_002"):
+            (sdir / name).mkdir()
+            (sdir / name / "frame_0001.jpg").write_bytes(b"")
+        st8 = BatchState(
+            "src_sync",
+            run_dir,
+            {**settings, "endpoint": ep},
+            [sdir / "c_001", sdir / "c_002"],
+        )
+        st8.save()
+        save_overrides(
+            run_dir,
+            {"c_001": {"verdict": True, "updated_at": "t"}},
+            batch_id="src_sync",
+        )
+        analyze._refresh_batches()
+        analyze.source_combo.setCurrentIndex(0)
+        app.processEvents()
+
+        def _rows() -> dict[str, int]:
+            out: dict[str, int] = {}
+            for r in range(analyze.batch_table.rowCount()):
+                it0 = analyze.batch_table.item(r, 0)
+                if it0 is not None:
+                    out[it0.text()] = r
+            return out
+
+        analyze.batch_table.selectRow(_rows()["src_sync"])
+        app.processEvents()
+        check(
+            "selecting a batch switches the clip source combo",
+            cond=analyze.source_combo.currentData() == "cut_clips_final",
+            detail=f"source={analyze.source_combo.currentData()}",
+        )
+
+        # ---- the model column follows the selected batch --------------- #
+        st_a = BatchState(
+            "view_a",
+            run_dir,
+            {**settings, "endpoint": ep},
+            [sdir / "c_001", sdir / "c_002"],
+        )
+        st_a.results = {
+            "c_001": {"clip": str(sdir / "c_001"), "is_curling_throw": True},
+            "c_002": {"clip": str(sdir / "c_002"), "is_curling_throw": False},
+        }
+        st_a.save()
+        st_b = BatchState(
+            "view_b",
+            run_dir,
+            {**settings, "endpoint": ep},
+            [sdir / "c_001", sdir / "c_002"],
+        )
+        st_b.results = {
+            "c_001": {"clip": str(sdir / "c_001"), "is_curling_throw": False},
+            "c_002": {"clip": str(sdir / "c_002"), "is_curling_throw": True},
+        }
+        st_b.save()
+        analyze._refresh_batches()
+        pane = analyze.browse_pane
+
+        def _settle() -> None:
+            """Drain loader restarts until no load is in flight."""
+            for _ in range(10):
+                pane.wait_loader()
+                app.processEvents()
+                if (
+                    pane._loader is None or not pane._loader.isRunning()
+                ) and not pane._pending_force:
+                    return
+
+        def _model_cells() -> tuple[str, str]:
+            return pane._model_text("c_001"), pane._model_text("c_002")
+
+        analyze.batch_table.selectRow(_rows()["view_a"])
+        _settle()
+        check(
+            "the batch pick survives the clip-source reload",
+            cond=pane._batch_id == "view_a",
+            detail=f"pick={pane._batch_id}",
+        )
+        check(
+            "selecting batch A shows batch A's model answers",
+            cond=(
+                _model_cells()[0].startswith("YES")
+                and _model_cells()[1].startswith("no")
+            ),
+            detail=" / ".join(_model_cells()),
+        )
+        check(
+            "the stats label names the batch the verdicts come from",
+            cond="batch view_a" in pane.stats_label.text(),
+            detail=pane.stats_label.text(),
+        )
+        analyze.batch_table.selectRow(_rows()["view_b"])
+        _settle()
+        check(
+            "selecting batch B shows batch B's model answers",
+            cond=(
+                _model_cells()[0].startswith("no")
+                and _model_cells()[1].startswith("YES")
+            ),
+            detail=" / ".join(_model_cells()),
+        )
+
+        def _button_row(btn: QPushButton) -> object:
+            """The nested layout holding btn, or None if not nested."""
+            parent = btn.parentWidget()
+            lay = parent.layout() if parent is not None else None
+            if lay is None:
+                return None
+            for i in range(lay.count()):
+                item = lay.itemAt(i)
+                if item is None:
+                    continue
+                sub = item.layout()
+                if sub is not None:
+                    for j in range(sub.count()):
+                        sub_item = sub.itemAt(j)
+                        if sub_item is not None and sub_item.widget() is btn:
+                            return sub
+                elif item.widget() is btn:
+                    return None
+            return None
+
+        row = _button_row(analyze.del_batch_btn)
+        check(
+            "delete is the 5th button in the batch action row",
+            cond=row is not None
+            and all(
+                _button_row(b) is row
+                for b in (
+                    analyze.dry_btn,
+                    analyze.start_btn,
+                    analyze.pause_btn,
+                    analyze.resume_btn,
+                )
+            ),
+        )
+        analyze.batch_table.selectRow(_rows()["src_sync"])
+        app.processEvents()
+
+        real_box = analyze_mod.QMessageBox
+
+        class _AutoYes:
+            StandardButton = real_box.StandardButton
+
+            @staticmethod
+            def question(*_args: object, **_kwargs: object) -> object:
+                """Always answer Yes so delete runs offscreen."""
+                return real_box.StandardButton.Yes
+
+        with mock.patch.object(analyze_mod, "QMessageBox", _AutoYes):
+            analyze._delete_selected_batch()
+        app.processEvents()
+        check(
+            "delete removes the batch state and its overrides",
+            cond=(
+                not (run_dir / "gui_batches" / "src_sync.json").exists()
+                and not (
+                    run_dir / "gui_batches" / "src_sync.overrides.json"
+                ).exists()
+            ),
+        )
+        analyze._refresh_batches()
+        check(
+            "deleted batch is gone from the table",
+            cond="src_sync" not in _rows(),
         )
 
         win.close()

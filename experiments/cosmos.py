@@ -41,8 +41,11 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+
+# experiments sit outside src/; make the pipeline modules importable.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from vp_common import (
-    PROMPTS_DIR,
     ClipJudgmentMinimal,
     find_videos,
     load_system_prompt,
@@ -63,7 +66,12 @@ from vp_common import (
 # ============================================================
 
 MODEL_ID = "nvidia/Cosmos3-Nano"
-DEFAULT_PROMPT_FILE = PROMPTS_DIR / "wheelchair_curling_cosmos.md"
+# the Cosmos prompt variants live with the experiments that use them
+DEFAULT_PROMPT_FILE = (
+    Path(__file__).resolve().parent
+    / "prompts"
+    / "wheelchair_curling_cosmos.md"
+)
 
 # Same short task prompt as classify_curling.py — the system prompt file
 # carries all the labeling rules (and, for this model, only the verdict).
