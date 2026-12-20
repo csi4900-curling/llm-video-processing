@@ -1,5 +1,7 @@
 # Video processing pipeline — wheelchair curling throw detection
 
+[![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded) [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 Tools for building a wheelchair-curling throw dataset: cut broadcast footage
 into short clips, detect the camera cuts and stone sightings that define each
 clip, build contact sheets, then ask a vision model (a local
@@ -134,3 +136,8 @@ Both smoke tests run against stub HTTP servers and synthetic videos, so they
 need no GPU and no real endpoint. The lint and type-check gates are the repo's
 quality bar: ruff with `select = ["ALL"]` and basedpyright in standard mode
 must stay at zero errors and zero warnings.
+
+## License
+
+Distributed under the MITNC-1.0 License. See [LICENSE](LICENSE) for more
+information.
