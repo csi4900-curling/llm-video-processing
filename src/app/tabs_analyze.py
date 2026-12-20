@@ -60,9 +60,9 @@ from app.batch import (
 from app.pane_browse import BrowsePane
 
 
-# the balancer child process needs the lb extra; the GUI itself does not.
-# gpu_lb.py sys.exits at import time when fastapi/uvicorn/httpx are missing,
-# so a missing extra surfaces as SystemExit, not ImportError.
+# fastapi/uvicorn/httpx are main deps, but a partial venv is still possible.
+# gpu_lb.py sys.exits at import time when they are missing, so a broken
+# install surfaces as SystemExit, not ImportError.
 try:
     from gpu_lb import local_gguf_models
 except SystemExit:
@@ -672,9 +672,9 @@ class AnalyzeTab(QWidget):
         if local_gguf_models is None:
             QMessageBox.warning(
                 self,
-                "lb extra missing",
-                "The load balancer needs the lb extra:\n\n"
-                "    uv sync --extra lb\n",
+                "Balancer deps missing",
+                "The load balancer needs fastapi, uvicorn and httpx:\n\n"
+                "    uv sync --all-extras\n",
             )
             return
         dlg = _BalancerDialog(self)

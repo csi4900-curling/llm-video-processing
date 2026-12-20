@@ -69,7 +69,7 @@ try:
 except ImportError as _exc:
     sys.exit(
         f"error: gpu_lb needs fastapi, uvicorn and httpx ({_exc}).\n"
-        "       install them with:  uv sync --extra lb"
+        "       install them with:  uv sync --all-extras"
         "  (or pip install fastapi uvicorn httpx)"
     )
 

@@ -31,16 +31,16 @@ because the cut pipeline imports them.
 Uses [uv](https://docs.astral.sh/uv/) (manages `.venv/` itself):
 
 ```sh
-uv sync                 # the whole default pipeline + GUI, YOLO included
+uv sync                 # the whole default pipeline + GUI + GPU balancer
 ```
 
 The default install covers preprocessing, the cut pipeline, contact sheets,
-classification and the GUI. Add extras only for what you use:
+classification, the GUI and the GPU balancer. Add extras only for what you use:
 
 ```sh
 uv sync --extra cosmos  # local Cosmos3-Nano inference (experiments/cosmos.py)
 uv sync --extra dev     # ruff + basedpyright
-uv sync --extra lb      # multi-GPU load balancer (src/gpu_lb.py)
+uv sync --extra notes   # slide tooling under notes/presentation (python-pptx)
 ```
 
 If a venv already exists and you want to add an extra, pass every extra you
