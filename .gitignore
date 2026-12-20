@@ -15,9 +15,10 @@ runs/*
 !media/.gitkeep
 !runs/.gitkeep
 
-# personal notes/tracking
+# personal notes/tracking (the presentation is part of the project)
 TODO.md
-notes/
+notes/*
+!notes/presentation/
 
 # YOLO model and datasets
 yolo

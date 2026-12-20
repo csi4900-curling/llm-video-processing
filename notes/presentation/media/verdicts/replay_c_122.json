@@ -1,0 +1,7 @@
+{
+  "clip": "c_122",
+  "is_curling_throw": false,
+  "confidence": 0.95,
+  "reason": "Frame 9 shows a large silver Paralympic logo transition animation overlaid on the screen, a replay tell, and frames 1-8 show only the team standing idle with no delivery; frame 10 also has athletes visible rather than a lone gliding stone.",
+  "description": "China team stands at the sheet before a replay transition, with no live throw visible."
+}
