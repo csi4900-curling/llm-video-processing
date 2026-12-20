@@ -12,13 +12,16 @@ Bottom pane: split-view clip/frame browser with labeling (see pane_browse.py).
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QProcess, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -57,6 +60,99 @@ from app.batch import (
 from app.pane_browse import BrowsePane
 
 
+# the balancer child process needs the lb extra; the GUI itself does not.
+# gpu_lb.py sys.exits at import time when fastapi/uvicorn/httpx are missing,
+# so a missing extra surfaces as SystemExit, not ImportError.
+try:
+    from gpu_lb import local_gguf_models
+except SystemExit:
+    local_gguf_models = None
+
+SRC_DIR = Path(__file__).resolve().parents[1]
+GPU_LB_SCRIPT = SRC_DIR / "gpu_lb.py"
+
+
+def build_balancer_command(
+    model: str, gpus: str, context: int, port: int
+) -> list[str]:
+    """Command line the Start balancer button runs (gpu_lb.py as a child)."""
+    return [
+        sys.executable,
+        str(GPU_LB_SCRIPT),
+        "--model",
+        model,
+        "--gpus",
+        gpus,
+        "--max-seq-length",
+        str(context),
+        "--port",
+        str(port),
+    ]
+
+
+class _BalancerDialog(QDialog):
+    """Settings dialog mirroring gpu_lb.py's flags plus its model picker."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        """Build model/GPUs/context/port fields; model list from the cache."""
+        super().__init__(parent)
+        self.setWindowTitle("Start load balancer")
+        form = QFormLayout(self)
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.model_combo.setPlaceholderText("pick a model or type a repo id")
+        refresh = QPushButton("Refresh")
+        refresh.setToolTip("Re-scan the HuggingFace cache for GGUF models")
+        refresh.clicked.connect(self._rescan)
+        row = QHBoxLayout()
+        row.addWidget(self.model_combo, 1)
+        row.addWidget(refresh)
+        form.addRow("Model", row)
+        self._rescan()
+        self.gpus_edit = QLineEdit("0,1")
+        form.addRow("GPUs", self.gpus_edit)
+        self.context_spin = QSpinBox()
+        self.context_spin.setRange(0, 1_048_576)
+        self.context_spin.setSpecialValueText("auto (model default)")
+        self.context_spin.setValue(32768)
+        form.addRow("Context", self.context_spin)
+        self.port_spin = QSpinBox()
+        self.port_spin.setRange(1024, 65535)
+        self.port_spin.setValue(8000)
+        form.addRow("Port", self.port_spin)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        start_btn = QPushButton("Start")
+        start_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        buttons.addWidget(start_btn)
+        buttons.addWidget(cancel_btn)
+        form.addRow(buttons)
+
+    def _rescan(self) -> None:
+        """Refill the model combo from the cache, keeping typed text."""
+        current = self.model_combo.currentText().strip()
+        self.model_combo.clear()
+        if local_gguf_models is not None:
+            for m in local_gguf_models():
+                self.model_combo.addItem(m)
+        # blank start: serving the wrong model must not be one click away
+        self.model_combo.setCurrentIndex(-1)
+        if current:
+            self.model_combo.setEditText(current)
+
+    def values(self) -> tuple[str, str, int, int]:
+        """The dialog's (model, gpus, context, port) selection."""
+        return (
+            self.model_combo.currentText().strip(),
+            self.gpus_edit.text().strip() or "0,1",
+            self.context_spin.value(),
+            self.port_spin.value(),
+        )
+
+
 class AnalyzeTab(QWidget):
     """Classify a run dir's clips via the local endpoint.
 
@@ -74,6 +170,11 @@ class AnalyzeTab(QWidget):
         self._clips_all: list[Path] = []
         self._frames_only = False
         self._suppress_load = False  # while the set picker is being nudged
+        self._lb_proc: QProcess | None = None
+        app = QApplication.instance()
+        if app is not None:
+            # closing the GUI must not orphan the replicas
+            app.aboutToQuit.connect(self._stop_balancer)
 
         # top pane, left column: server + settings + input
         server_grp = QGroupBox("Server & model")
@@ -106,6 +207,13 @@ class AnalyzeTab(QWidget):
         model_row.addWidget(self.model_combo, 1)
         model_row.addWidget(refresh_btn)
         srv_form.addRow("Model", model_row)
+        self.balancer_btn = QPushButton("Start balancer")
+        self.balancer_btn.setToolTip(
+            "Run gpu_lb.py as a child process: one GGUF replica per GPU "
+            "behind one load-balanced endpoint"
+        )
+        self.balancer_btn.clicked.connect(self._on_balancer_clicked)
+        srv_form.addRow("Balancer", self.balancer_btn)
 
         settings_grp = QGroupBox("Settings (CLI defaults)")
         set_grid = QGridLayout(settings_grp)
@@ -130,7 +238,11 @@ class AnalyzeTab(QWidget):
         self.thinking_combo.addItems(["on", "off"])
         self.conc_spin = QSpinBox()
         self.conc_spin.setRange(1, 64)
-        self.conc_spin.setValue(1)
+        self.conc_spin.setValue(4)
+        self.conc_spin.setToolTip(
+            "Clips in flight at once; a finishing clip is replaced "
+            "immediately. A load balancer spreads them across replicas."
+        )
         self.timeout_spin = QDoubleSpinBox()
         self.timeout_spin.setRange(5.0, 3600.0)
         self.timeout_spin.setValue(300.0)
@@ -546,6 +658,81 @@ class AnalyzeTab(QWidget):
         self._populate_model_combo(ids, default_model)
         model_list = ", ".join(ids) if ids else "(none)"
         self._log(f"{label}: {model_list}")
+
+    # -- gpu_lb launcher --------------------------------------------------
+
+    def _on_balancer_clicked(self) -> None:
+        """Stop a running balancer, or ask for settings and start one."""
+        if (
+            self._lb_proc is not None
+            and self._lb_proc.state() == QProcess.ProcessState.Running
+        ):
+            self._stop_balancer()
+            return
+        if local_gguf_models is None:
+            QMessageBox.warning(
+                self,
+                "lb extra missing",
+                "The load balancer needs the lb extra:\n\n"
+                "    uv sync --extra lb\n",
+            )
+            return
+        dlg = _BalancerDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        model, gpus, context, port = dlg.values()
+        if not model:
+            QMessageBox.warning(self, "No model", "Pick a model first.")
+            return
+        self._start_balancer(
+            build_balancer_command(model, gpus, context, port), port
+        )
+
+    def _start_balancer(self, cmd: list[str], port: int) -> None:
+        """Run gpu_lb.py as a child process and mirror it into the log."""
+        self._log("[balancer] " + " ".join(cmd))
+        proc = QProcess(self)
+        proc.setProgram(cmd[0])
+        proc.setArguments(cmd[1:])
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._on_lb_output)
+        proc.finished.connect(self._on_lb_finished)
+        self._lb_proc = proc
+        proc.start()
+        self.endpoint_edit.setText(f"http://127.0.0.1:{port}/v1")
+        self.balancer_btn.setText("Stop balancer")
+
+    def _on_lb_output(self) -> None:
+        """Drain the balancer's stdout into the log view."""
+        proc = self._lb_proc
+        if proc is None:
+            return
+        text = bytes(proc.readAllStandardOutput().data()).decode(
+            "utf-8", "replace"
+        )
+        for line in text.splitlines():
+            if line.strip():
+                self._log(f"[balancer] {line}")
+
+    def _on_lb_finished(
+        self, exit_code: int, _status: QProcess.ExitStatus
+    ) -> None:
+        """Log the balancer's exit and hand the button back."""
+        self._log(f"[balancer] exited (code {exit_code})")
+        self.balancer_btn.setText("Start balancer")
+
+    def _stop_balancer(self) -> None:
+        """SIGTERM the balancer; it tears its replicas down on exit."""
+        proc = self._lb_proc
+        if proc is None or proc.state() != QProcess.ProcessState.Running:
+            return
+        self._log("[balancer] stopping...")
+        proc.terminate()
+        if not proc.waitForFinished(30_000):
+            self._log("[balancer] did not stop in time; killing")
+            proc.kill()
+            proc.waitForFinished(5_000)
+        self.balancer_btn.setText("Start balancer")
 
     def _pick_prompt(self) -> None:
         """Open a file dialog for the system prompt file."""

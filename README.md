@@ -40,6 +40,7 @@ classification and the GUI. Add extras only for what you use:
 ```sh
 uv sync --extra cosmos  # local Cosmos3-Nano inference (experiments/cosmos.py)
 uv sync --extra dev     # ruff + basedpyright
+uv sync --extra lb      # multi-GPU load balancer (src/gpu_lb.py)
 ```
 
 If a venv already exists and you want to add an extra, pass every extra you
@@ -115,6 +116,43 @@ Source videos live in `media/`; every run gets its own
    ```sh
    uv run --no-sync python src/preview_clips.py runs/<run>/cut_clips_final
    ```
+
+## Multi-GPU classification (gpu_lb)
+
+Classification is the slow part of a full match. `src/gpu_lb.py` runs N
+replicas of one GGUF model, one per GPU, behind a single load-balanced
+OpenAI-compatible endpoint, so client concurrency spreads across cards
+instead of queueing behind one server.
+
+```sh
+uv run --no-sync python src/gpu_lb.py         # 2 replicas, GPUs 0+1, :8000
+uv run --no-sync python src/gpu_lb.py --check # prerequisites only
+uv run --no-sync python src/gpu_lb.py --fake  # stub replicas, no GPU needed
+```
+
+Each replica is an `unsloth run --api-only` llama.cpp server pinned to one
+card, keeping the GGUF quantized (the Unsloth Python loader would
+dequantize it to bf16 and not fit a 24 GB card). With no `--model`, a
+picker lists the GGUF repos already in your HuggingFace cache, re-scans on
+request and accepts any repo id, like the GUI's model combo; `--model`
+takes any HF repo or local path. The quant is not hard-coded either: a
+blank `--variant` serves the quant already downloaded for that repo.
+Point any OpenAI client at
+`http://127.0.0.1:8000/v1`: the GUI's Analyze tab endpoint field, or
+`classify_curling.py --endpoint`. Routing is least-loaded by default
+(`--routing`), each replica gets a 32768-token context (`--max-seq-length`,
+0 = model default), two decode slots (`--parallel 2`) and the vision
+projector on the GPU (`--mmproj-offload`; `--no-mmproj-offload` to let
+Unsloth decide), `--speculative-type dflash` to force the draft model on
+both cards (auto may drop it on tighter ones), and replicas start at
+port 8890 (`--base-port`; 8888 is unsloth-desktop's). A status page with per-replica in-flight and served
+counts lives at `http://127.0.0.1:8000/`, and Ctrl-C tears every replica
+down. The Analyze tab also has a Start balancer button: a dialog (model
+from your HuggingFace cache, GPUs, context, port) spawns `gpu_lb.py`,
+mirrors its log into the tab, points the endpoint field at it, and
+stopping the GUI stops the balancer and its replicas. `--attach URL[=KEY]`
+balances servers you started yourself; `--gpus 0,1` and `--pin {env,gpu-flag}`
+choose placement. Replica logs land in `gpu_lb_logs/` (git-ignored).
 
 ## Prompts
 

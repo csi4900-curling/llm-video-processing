@@ -8,12 +8,18 @@ endpoint. Run from anywhere:
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import json
+import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
@@ -25,6 +31,15 @@ sys.path.insert(0, str(SRC_DIR))
 
 from pydantic import ValidationError  # noqa: E402
 
+import gpu_lb  # noqa: E402
+from gpu_lb import (  # noqa: E402
+    Backend,
+    Balancer,
+    backend_env,
+    build_command,
+    local_gguf_models,
+    port_free,
+)
 from vp_common import (  # noqa: E402
     FFMPEG,
     ClipJudgment,
@@ -601,6 +616,271 @@ def main() -> None:
             ),
         )
         server2.shutdown()
+
+        # ---- [10] gpu_lb balancer: routing logic + stub end-to-end ---- #
+        print("[10] gpu_lb balancer ...")
+        models = local_gguf_models()
+        check(
+            "model picker scans the HF cache without crashing",
+            cond=isinstance(models, list)
+            and all("--" not in m for m in models),
+            detail=str(models),
+        )
+        fake_cache = tmp / "hf_hub"
+        snap = (
+            fake_cache
+            / "models--unsloth--Muse-Glimmer-1.5-30B-GGUF"
+            / "snapshots"
+            / "abc123"
+        )
+        snap.mkdir(parents=True)
+        (snap / "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf").write_bytes(b"")
+        (snap / "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf").write_bytes(b"")
+        (snap / "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf").write_bytes(b"")
+        (snap / "mtp-Muse-Glimmer-1.5-30B.gguf").write_bytes(b"")
+        # a newer, half-fetched snapshot must not hide the older complete one
+        partial = snap.parent / "fff000"
+        partial.mkdir()
+        (partial / "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf").write_bytes(b"")
+        os.utime(snap, (100, 100))
+        os.utime(partial, (200, 200))
+        snap2 = (
+            fake_cache
+            / "models--unsloth--Qwen4-35B-A3B-GGUF"
+            / "snapshots"
+            / "def456"
+        )
+        (snap2 / "UD-Q6_K_XL").mkdir(parents=True)
+        (snap2 / "MTP").mkdir()
+        (snap2 / "mmproj-F16.gguf").write_bytes(b"")
+        saved_cache = gpu_lb.HF_HUB_CACHE
+        gpu_lb.HF_HUB_CACHE = fake_cache
+        try:
+            check(
+                "variant detection reads the downloaded quant",
+                cond=gpu_lb.local_variant("unsloth/Muse-Glimmer-1.5-30B-GGUF")
+                == "UD-Q4_K_XL",
+            )
+            check(
+                "quant-as-subdirectory repos resolve too",
+                cond=gpu_lb.local_variant("unsloth/Qwen4-35B-A3B-GGUF")
+                == "UD-Q6_K_XL",
+            )
+            check(
+                "uncached repo has no variant",
+                cond=gpu_lb.local_variant("unsloth/Not-Cached-GGUF") == "",
+            )
+        finally:
+            gpu_lb.HF_HUB_CACHE = saved_cache
+        bs = [
+            Backend(gpu=0, port=1, ready=True, api_key="k"),
+            Backend(gpu=1, port=2, ready=True, api_key="k"),
+        ]
+        bs[1].in_flight = 3
+        lb = Balancer(bs, "least-loaded")
+        check(
+            "least-loaded routes to the idle replica",
+            cond=lb.order()[0].gpu == 0,
+        )
+        bs[0].ready = False
+        check(
+            "dead replicas are excluded from routing",
+            cond=[b.gpu for b in lb.order()] == [1],
+        )
+        bs[0].ready = True
+        rr = Balancer(bs, "round-robin")
+        picks = [rr.order()[0].gpu for _ in range(4)]
+        check(
+            "round-robin alternates replicas",
+            cond=picks == [0, 1, 0, 1],
+            detail=str(picks),
+        )
+
+        saved_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        try:
+            os.environ["CUDA_VISIBLE_DEVICES"] = "9"
+            env_e = backend_env(argparse.Namespace(pin="env"), 1)
+            check(
+                "pin=env confines the replica to its own GPU",
+                cond=env_e.get("CUDA_VISIBLE_DEVICES") == "1",
+            )
+            env_f = backend_env(argparse.Namespace(pin="gpu-flag"), 1)
+            check(
+                "pin=gpu-flag drops an inherited CUDA_VISIBLE_DEVICES",
+                cond="CUDA_VISIBLE_DEVICES" not in env_f,
+            )
+        finally:
+            if saved_cvd is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = saved_cvd
+
+        ns = argparse.Namespace(
+            model="m",
+            variant="v",
+            unsloth="/x/unsloth",
+            parallel=2,
+            max_seq_length=8192,
+            gpu_memory_mode="auto",
+            pin="gpu-flag",
+            disable_tools=False,
+            extra=[],
+            mmproj_offload=True,
+            speculative_type="auto",
+        )
+        cmd = build_command(ns, 1, 8888)
+        check(
+            "gpu-flag pin passes --gpus, model:variant, mmproj offload",
+            cond="--gpus" in cmd
+            and "m:v" in cmd
+            and "--mmproj-offload" in cmd,
+            detail=" ".join(cmd),
+        )
+        ns.mmproj_offload = False
+        check(
+            "mmproj offload can be turned off",
+            cond="--mmproj-offload" not in build_command(ns, 1, 8888),
+        )
+        ns.speculative_type = "dflash"
+        check(
+            "forced speculative type reaches the replica command",
+            cond="--speculative-type" in build_command(ns, 1, 8888),
+        )
+        ns.speculative_type = "auto"
+        check(
+            "auto speculative type is not forwarded",
+            cond="--speculative-type" not in build_command(ns, 1, 8888),
+        )
+        busy = socket.socket()
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        busy_port = busy.getsockname()[1]
+        try:
+            check(
+                "port_free detects a listening port",
+                cond=not port_free(busy_port),
+            )
+        finally:
+            busy.close()
+
+        def _free_port() -> int:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                return s.getsockname()[1]
+
+        def _get(url: str) -> tuple[int, bytes]:
+            # localhost stub URL by construction
+            with urllib.request.urlopen(url, timeout=30) as r:  # noqa: S310
+                return r.status, r.read()
+
+        def _post(url: str, payload: dict) -> tuple[int, bytes]:
+            req = urllib.request.Request(  # noqa: S310
+                url,
+                data=json.dumps(payload).encode(),
+                headers={"content-type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:  # noqa: S310
+                return r.status, r.read()
+
+        lb_port = _free_port()
+        base_port = _free_port()
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(SRC_DIR / "gpu_lb.py"),
+                "--fake",
+                "--model",
+                "stub/model",
+                "--port",
+                str(lb_port),
+                "--base-port",
+                str(base_port),
+                "--log-dir",
+                str(tmp / "lb_logs"),
+                "--quiet",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+            cwd=PROJECT_ROOT,
+        )
+        try:
+            base = f"http://127.0.0.1:{lb_port}"
+            deadline = time.time() + 60
+            up = False
+            while time.time() < deadline:
+                with contextlib.suppress(OSError, ValueError):
+                    code, body = _get(f"{base}/health")
+                    if code == 200 and json.loads(body)["ready_backends"] == 2:
+                        up = True
+                        break
+                time.sleep(0.5)
+            check("stub balancer comes up with 2 replicas", cond=up)
+
+            code, body = _post(
+                f"{base}/v1/chat/completions",
+                {"model": "m", "messages": [{"role": "user", "c": 1}]},
+            )
+            content = json.loads(body)["choices"][0]["message"]["content"]
+            check(
+                "non-stream chat completion passes through",
+                cond=code == 200 and content.startswith("hello from gpu"),
+                detail=f"{code} {content!r}",
+            )
+            code, body = _post(
+                f"{base}/v1/chat/completions",
+                {
+                    "model": "m",
+                    "messages": [{"role": "user", "c": 1}],
+                    "stream": True,
+                },
+            )
+            check(
+                "stream chat completion passes through as SSE",
+                cond=(
+                    code == 200
+                    and body.count(b"data: {") == 3
+                    and b"[DONE]" in body
+                ),
+                detail=body[:120].decode(errors="replace"),
+            )
+            code, body = _get(f"{base}/")
+            check(
+                "status page renders",
+                cond=code == 200 and b"load balancer" in body,
+            )
+            code, body = _get(f"{base}/v1/models")
+            check(
+                "balancer /v1/models lists the model (GUI Refresh path)",
+                cond=code == 200
+                and any(
+                    m.get("id") == "stub/model"
+                    for m in json.loads(body)["data"]
+                ),
+                detail=body[:120].decode(errors="replace"),
+            )
+            for _ in range(6):
+                _post(
+                    f"{base}/v1/chat/completions",
+                    {"model": "m", "messages": [{"role": "user", "c": 1}]},
+                )
+            _, body = _get(f"{base}/health")
+            backs = json.loads(body)["backends"]
+            check(
+                "least-loaded spreads traffic over both replicas",
+                cond=all(b["served"] >= 1 for b in backs),
+                detail=str([b["served"] for b in backs]),
+            )
+            check(
+                "in-flight returns to zero after traffic (no leak)",
+                cond=all(b["in_flight"] == 0 for b in backs),
+                detail=str([b["in_flight"] for b in backs]),
+            )
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
         server.shutdown()
     finally:

@@ -782,6 +782,37 @@ def main() -> None:
         print("[10] MainWindow offscreen ...")
         win = MainWindow()
         analyze = win.analyze_tab
+        cmd = analyze_mod.build_balancer_command("m", "0,1", 32768, 8123)
+        check(
+            "balancer command targets gpu_lb.py with the picked values",
+            cond=analyze_mod.GPU_LB_SCRIPT.is_file()
+            and cmd[1] == str(analyze_mod.GPU_LB_SCRIPT)
+            and cmd[2:]
+            == [
+                "--model",
+                "m",
+                "--gpus",
+                "0,1",
+                "--max-seq-length",
+                "32768",
+                "--port",
+                "8123",
+            ],
+            detail=" ".join(cmd),
+        )
+        dlg = analyze_mod._BalancerDialog()
+        check(
+            "balancer dialog defaults (0,1 / 32768 / :8000)",
+            cond=dlg.values() == ("", "0,1", 32768, 8000),
+            detail=str(dlg.values()),
+        )
+        check(
+            "analyze tab has a Start balancer button",
+            cond=any(
+                b.text() == "Start balancer"
+                for b in analyze.findChildren(QPushButton)
+            ),
+        )
         analyze.set_run_dir_text(str(run_dir))
         check(
             "analyze tab lists clips",

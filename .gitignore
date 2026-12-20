@@ -23,5 +23,8 @@ notes/
 yolo
 yolov8n.pt
 
+# load-balancer replica logs
+gpu_lb_logs/
+
 # agent session config
 .qwen/
