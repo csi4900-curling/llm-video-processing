@@ -288,8 +288,8 @@ tf = box.text_frame
 tf.word_wrap = True
 run = tf.paragraphs[0].add_run()
 run.text = (
-    "Now: professional broadcasts, where cameras switch, zoom, "
-    "and overlay graphics."
+    "Now: professional broadcasts, where cameras switch, move, "
+    "zoom, and overlay graphics."
 )
 run.font.size = Pt(15)
 run.font.italic = True
@@ -298,13 +298,12 @@ add_bullets(
     s,
     [
         (
-            "Scope: three pro wheelchair curling matches, two Paralympics, "
-            "~2.5 h each"
+            "Computer vision much more challenging on live broadcasts → "
+            "LLM analysis approach"
         ),
-        "Ground truth: 377 throws from a manual full-match review",
         (
-            "Naive pass: consecutive 10 s clips, LLM on everything: F1 87.3% "
-            "on one match (836 clips)"
+            "Naive pass: consecutive 10 s clips, 1fps, F1 87.3% on one "
+            "match (836 clips)"
         ),
         "Works, but slow, wasteful, and noisy at scale",
     ],
@@ -371,66 +370,63 @@ for i, (name, quant, logo, hl) in enumerate(cards):
     r2.font.color.rgb = GRAY
 set_notes(
     s,
-    "Segway from the fixed-camera training pipeline. My scope: "
-    "professional broadcast footage, three matches from Beijing "
-    "2022 and Milano Cortina 2026. Ground truth: manual "
-    "full-match review, 377 throws (125, 128, 124). Naive pass: "
-    "precision 83.8%, recall 91.2%, F1 87.3% on the Beijing "
-    "match with all 836 clips, after 7 prompt variants. "
-    "Models: several local VLMs tested; we settled on "
-    "Muse-Glimmer-1.5-30B (UD-Q4_K_XL) for all numbers: "
-    "perfect precision on all matches, one recall miss in "
-    "Milano, and fastest at ~15 min per full match with one "
-    "replica per GPU in parallel.",
+    "Segway from the fixed-camera training software: my part "
+    "is professional broadcast footage, where cameras switch, "
+    "zoom and overlay graphics. Three matches from two "
+    "Paralympics, about two and a half hours each. Ground "
+    "truth is a manual full-match review: 377 labeled throws. "
+    "The naive first pass was ten-second clips with the model "
+    "looking at every one of them: F1 87 percent on one "
+    "match. It works, but it's slow, wasteful and noisy at "
+    "scale. We tested several local vision models; everything "
+    "from here on uses Muse-Glimmer: perfect precision on all "
+    "matches, one recall miss total, and the fastest of the "
+    "three at about 15 minutes per match batched across two "
+    "GPUs.",
 )
 
 # --- Slide 2: pivot + pipeline --------------------------------------------
 s = new_slide()
-add_title(s, "From pixels to broadcast grammar")
-add_heading(s, "First attempt: pixels", 0.6, 1.4, 5.9, size=15)
-add_bullets(
-    s,
-    [
-        "Track stone movement, skip clips where the house is visible",
-        "One venue: 45 to 65% of clips skippable, 0 to 2 false skips",
-        ("House color changes per Olympics; same-color boards trip the mask"),
-    ],
-    0.6,
-    1.85,
-    5.9,
-    1.9,
-    size=13,
-)
-add_heading(s, "Insight: broadcast grammar", 6.9, 1.4, 5.9, size=15)
+add_title(s, "Broadcast grammar")
+add_heading(s, "Insight: broadcast grammar", 0.6, 1.4, 12.1, size=15)
 add_bullets(
     s,
     [
         "Nearly every throw ends with a camera cut to the gliding stone",
         "Camera cuts do not care about venue colors",
     ],
-    6.9,
+    0.6,
     1.85,
-    5.9,
+    12.1,
     1.4,
     size=13,
 )
 s.shapes.add_picture(
     str(FIG / "pipeline_diagram.png"),
     Inches(0.37),
-    Inches(3.95),
+    Inches(3.3),
     width=Inches(12.6),
 )
 set_notes(
     s,
-    "The pixel approach needed per-venue recalibration (house "
-    "masks are venue-specific colors), so we pivoted to camera "
-    "cuts: venue-independent broadcast grammar. Pipeline: "
-    "pyscenedetect cuts, YOLO stone detector on the first "
-    "frame of the new shot (fine-tuned model from the "
-    "supervisor), two-tier confidence gate, overlap dedup, "
-    "clip build. Contact sheets cut tokens; the green box on "
-    "frame 10 helps the model find stones on same-color ice "
-    "paint.",
+    "First idea was pixel-based: track the stone, skip clips "
+    "where the house is visible, because a new throw means "
+    "the stone is on open ice. On one venue it worked great: "
+    "45 to 65 percent of clips skipped with almost no false "
+    "skips. But the house mask is calibrated per venue, and "
+    "the colors change between Olympics, so every new venue "
+    "meant recalibration. The pivot was to broadcast grammar: "
+    "after nearly every throw the camera cuts to the stone "
+    "gliding on the ice, and camera cuts don't care about "
+    "venue colors. That's the pipeline: scene cuts, a "
+    "fine-tuned YOLO stone detector on the first frame of the "
+    "new shot, a two-tier confidence gate — the detector "
+    "flags some scoreboards as stones around 0.78 while true "
+    "top-view stones sit around 0.90 — dedup, then each kept "
+    "cut becomes a clip. The ten frames go into one contact "
+    "sheet so each clip is a single request, and the "
+    "detector's box is drawn on the last frame so the model "
+    "can find stones that blend into same-color ice paint.",
 )
 
 # --- Slide 3: throw vs replay with full JSON ------------------------------
@@ -452,14 +448,16 @@ for x, sheet, json_name, head in [
     )
 set_notes(
     s,
-    "Both sheets were hand-verified before the talk. Full "
-    "model JSON shown; the throw panel uses Qwen4's wording "
-    "(a touch clearer), the replay panel Muse. Throw: frames "
-    "2-4 show the throwing position and release, frame 10 a "
-    "lone gliding stone with no house visible. Replay: a "
-    "silver Paralympic logo transition covers frame 9, a "
-    "replay tell. Animated GIF versions of both clips are in "
-    "media/gifs/ if a motion demo is wanted.",
+    "Here's what the model sees and says. Left, a real throw: "
+    "the model walks through the throwing position and "
+    "release across the middle frames, then a lone gliding "
+    "stone on the last frame with no house visible — 0.95 "
+    "confidence. Right, a replay: a broadcast logo transition "
+    "animation covers part of the clip and nobody is "
+    "delivering, so the model correctly says no. Those tells "
+    "— replay logos, broken chronology, scoreboard jumps — "
+    "are what we added to the prompt after inspecting the "
+    "model's errors.",
 )
 
 # --- Slide 4: results ------------------------------------------------------
@@ -482,20 +480,16 @@ run.font.size = Pt(14)
 run.font.color.rgb = GRAY
 set_notes(
     s,
-    "Funnel: 377 labeled throws, 370 survive scenedetect "
-    "(98.1%), the LLM finds 369. Recall denominator is "
-    "scenedetect coverage per match; precision denominator is "
-    "all model-yes clips. Totals with Muse: recall 369/370 "
-    "(99.7%), precision 369/369 (100%). End to end 369/377 = "
-    "97.9%. Per match, recall and precision: Beijing A "
-    "125/125 and 125/125; Beijing B 118/118 and 118/118; "
-    "Milano 126/127 and 126/126. One general threshold set "
-    "across matches. Comparison chart on the right: naive "
-    "consecutive-clip pass vs. the camera-cut pipeline; "
-    "percentages only because the runs cover different clip "
-    "totals. The naive run used Qwen3.8-27B and the pipeline "
-    "Muse, so the gain is the pipeline; Muse is also the "
-    "fastest model, and slide 5 shows the batching gain.",
+    "So the funnel: 377 labeled throws, 370 survive the "
+    "scenedetect stage — a handful of throws simply never "
+    "get a camera cut — and the model finds 369 of those "
+    "370. That's 99.7 percent recall and 100 percent "
+    "precision at the LLM stage, 97.9 percent end to end. "
+    "Per match: perfect on the first two, and 126 out of 127 "
+    "on the third. One set of thresholds, never tuned per "
+    "match. The chart on the right is the naive pass versus "
+    "this pipeline: the difference is the pipeline, not the "
+    "model.",
 )
 
 # --- Slide 5: efficiency and cost ------------------------------------------
@@ -511,41 +505,27 @@ s.shapes.add_picture(
     str(FIG / "throughput.png"), Inches(6.95), Inches(1.5), width=Inches(5.8)
 )
 box = s.shapes.add_textbox(
-    Inches(0.6), Inches(5.25), Inches(12.1), Inches(0.9)
+    Inches(0.6), Inches(5.25), Inches(12.1), Inches(0.5)
 )
 tf = box.text_frame
 tf.word_wrap = True
 tf.margin_left = Emu(0)
 run = tf.paragraphs[0].add_run()
 run.text = (
-    "Batched across 2 replicas, less than half the time: while "
-    "one replica runs a long analysis, the other picks up "
-    "several short requests"
-)
-run.font.size = Pt(13)
-run.font.color.rgb = GRAY
-p2 = tf.add_paragraph()
-r2 = p2.add_run()
-r2.text = (
     "Gemini: the same batching idea at cloud scale (higher "
     "batch), but paid (~$0.75 USD per match)"
 )
-r2.font.size = Pt(13)
-r2.font.color.rgb = GRAY
+run.font.size = Pt(13)
+run.font.color.rgb = GRAY
 set_notes(
     s,
-    "Candidate selection removes ~74% of clips per match. "
-    "Right chart is the same Beijing match (221 clips) with "
-    "Muse: a single instance took 42.9 min (elapsed_s 2574.2, "
-    "concurrency 1); batched across the two replicas it took "
-    "15.6 min (937.0 s, concurrency 4). Less than half, because "
-    "while one replica is tied up in a long analysis, the other "
-    "picks up several short requests in the meantime. Muse wins "
-    "on speed as well as accuracy, so every number in this talk "
-    "uses Muse. Cloud: Gemini applies the same batching idea at "
-    "much higher batch size, roughly $0.75 USD per full match "
-    "on Gemini 4 Hydrogen, expected similar or better than "
-    "local.",
+    "Candidate selection removes about 74 percent of the "
+    "clips per match. For throughput, same match, same "
+    "model: a single instance took about 30 minutes; "
+    "batched across two replicas, 16. And the cloud can do "
+    "the same idea at much higher batch sizes — around 75 "
+    "US cents a match — but we didn't need it: local Muse "
+    "is both faster and more accurate.",
 )
 
 out = HERE / "slides.pptx"

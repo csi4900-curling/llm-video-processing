@@ -90,7 +90,7 @@ All figures are generated under `notes/presentation/`. Rerun `notes/presentation
 - V6. Clip-reduction chart: `figures/clip_reduction.png`, per match 836 to 221, 870 to 242, 912 to 226, with percent removed annotated.
 - V7. LLM totals chart: `figures/llm_totals.png`, grouped bars comparing the naive consecutive-clip pass (recall 91.2%, precision 83.8%) with the camera-cut pipeline on Muse (recall 99.7%, precision 100%). Percentages only, since the clip totals differ between the two runs.
 - V8. Comparison, built into the slides: naive pass F1 87.3% versus final pipeline recall 99.7% and precision 100%; Gemini $0.75 per match in the cloud.
-- V9. Batch chart: `figures/throughput.png`, Muse on one Beijing match, single instance ~43 min versus batched across 2 replicas ~16 min (`elapsed_s` 2574.2 vs 937.0, concurrency 1 vs 4). The sub-half time and the reason (while one replica runs a long analysis, the other picks up several short requests) are spoken, not charted.
+- V9. Batch chart: `figures/throughput.png`, Muse on one Beijing match, single instance ~30 min versus batched across 2 replicas ~16 min (`elapsed_s` 1829.7 vs 937.0, concurrency 1 vs 4).
 
 Source assets, if you need to go back to the runs. The Milano December run directory (name contains emoji and a full-width bar character, so quote it carefully in shells):
 
@@ -100,7 +100,7 @@ runs/China 🇨🇳 vs 🇨🇦 Canada - Wheelchair Curling Mixed Team Gold Meda
 
 Sheets and frames come from `<run>/cut_clips_final/c_001/` and `<run>/cut_clips_final/c_122/` (sheet.jpg plus frame_0001.jpg through frame_0010.jpg). Verdicts: the throw panel comes from the Qwen4 results file and the replay panel from `<run>/results_unsloth_Muse-Glimmer-1.5-30B-GGUF_on_20261219_235108.json` (see DEMO_PREFER in make_visuals.py).
 
-Slide mockup: `slides.pptx` (5 slides, 16:9, for the middle ~4-minute segment; speaker notes carry the talking points) with a PDF preview at `slides_preview.pdf`. Structure: 1. broadcasts context, naive pass, model cards with logos and quantizations (Muse highlighted); 2. pixel pivot plus pipeline diagram; 3. throw vs. replay demo with full model JSON panels (throw: Qwen4, replay: Muse); 4. results funnel plus naive-vs-pipeline comparison; 5. clip reduction, Muse single-vs-batched throughput chart, plus Gemini cost in USD. Per-match recall and precision live in the slide 4 speaker notes. Regenerate with `.venv/bin/python notes/presentation/make_slides.py`. For Google Slides, import via File > Import slides.
+Slide mockup: `slides.pptx` (5 slides, 16:9, for the middle ~4-minute segment; speaker notes carry the talking points) with a PDF preview at `slides_preview.pdf`. Structure: 1. broadcasts context, naive pass, model cards with logos and quantizations (Muse highlighted); 2. broadcast grammar plus pipeline diagram; 3. throw vs. replay demo with full model JSON panels (throw: Qwen4, replay: Muse); 4. results funnel plus naive-vs-pipeline comparison; 5. clip reduction, Muse single-vs-batched throughput chart, plus Gemini cost in USD. Per-match recall and precision live in the slide 4 speaker notes. Regenerate with `.venv/bin/python notes/presentation/make_slides.py`. For Google Slides, import via File > Import slides.
 
 ## Q&A backup (not presented)
 

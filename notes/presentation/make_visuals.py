@@ -257,12 +257,12 @@ def throughput_chart() -> None:
     """Muse on one match: single instance vs batched replicas.
 
     Wall-clock elapsed_s from the Beijing match results JSONs:
-    2574.2 s at concurrency 1 versus 937.0 s with one GGUF
+    1829.7 s at concurrency 1 versus 937.0 s with one GGUF
     replica per GPU. Slightly shorter than 7.5x4.5 so its
     bottom aligns with the clip-reduction chart on the slide.
     """
     modes = ["Single instance", "Batched, 2 replicas"]
-    minutes = [43, 16]
+    minutes = [30, 16]
     fig, ax = plt.subplots(figsize=(7.5, 4.1), dpi=200)
     bars = ax.barh(modes[::-1], minutes[::-1], color="#4878A8", height=0.6)
     for bar, m in zip(bars, minutes[::-1], strict=True):
@@ -273,7 +273,7 @@ def throughput_chart() -> None:
             va="center",
             fontsize=11,
         )
-    ax.set_xlim(0, 60)
+    ax.set_xlim(0, 40)
     ax.set_xlabel("Minutes per full match", fontsize=11)
     ax.set_title("Muse throughput: single vs batched", fontsize=13)
     ax.spines[["top", "right"]].set_visible(False)
