@@ -2,8 +2,6 @@
 name = "video-processing-pipeline"
 version = "0.1.0"
 description = "Wheelchair curling throw detection: clip preprocessing, model labeling CLI and PySide6 GUI."
-license = "LicenseRef-MITNC-1.0"
-license-files = ["LICENSE"]
 requires-python = ">=3.13"
 dependencies = [
     "requests>=2.31",
